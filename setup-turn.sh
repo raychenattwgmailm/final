@@ -126,8 +126,11 @@ ln -sf /etc/nginx/sites-available/live-https /etc/nginx/sites-enabled/live-https
 # stream 區塊必須放在設定檔最外層，modules-enabled 正是在最外層被引入
 cat > /etc/nginx/modules-enabled/99-live-stream.conf <<NGINX
 stream {
-    # 網頁與 wss 連線會在 TLS 交握時宣告 h2 或 http/1.1，TURN 連線不會
+    # 依 TLS 交握時宣告的協定分流，由上往下比對：
+    # 有些 TURN 用戶端會同時宣告 stun.turn 與 http/1.1，所以要先判斷 stun；
+    # 網頁與 wss 宣告 h2 或 http/1.1；沒有宣告的視為 TURN
     map \$ssl_preread_alpn_protocols \$live_backend {
+        ~stun\\.    127.0.0.1:8445;
         ~h2        127.0.0.1:8444;
         ~http/1    127.0.0.1:8444;
         default    127.0.0.1:8445;
