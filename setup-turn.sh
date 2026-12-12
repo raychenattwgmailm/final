@@ -33,6 +33,8 @@ apt-get install -y -q nginx libnginx-mod-stream certbot coturn openssl curl
 step "申請 HTTPS 憑證 ($DOMAIN)"
 mkdir -p "$WEBROOT"
 cat > /etc/nginx/sites-available/live-http <<NGINX
+# Azure 的網址較長，超過 nginx 預設的 64 位元組
+server_names_hash_bucket_size 128;
 server {
     listen 80;
     server_name $DOMAIN;
