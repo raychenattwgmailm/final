@@ -4,7 +4,8 @@
 .stream-video {
     position: relative !important;
     width: 100% !important;
-    min-height: 400px !important;
+    min-height: 0 !important;
+    aspect-ratio: 16 / 9 !important;
     border-radius: 20px !important;
     overflow: hidden !important;
     background: #000000 !important;
@@ -63,8 +64,8 @@
 /* 遠程視頻樣式 - 初始完全隱藏 */
 #remoteVideo {
     width: 100% !important;
-    height: 400px !important;
-    object-fit: cover !important;
+    height: auto !important;
+    object-fit: contain !important;
     border-radius: 20px !important;
     background: #000 !important;
     display: none !important;
@@ -83,6 +84,7 @@
     position: relative !important;
     top: auto !important;
     left: auto !important;
+    aspect-ratio: auto !important;
 }
 
 /* 直播信息區域美化 - 透明底色 - 僅在平板和桌面端生效 */
@@ -322,16 +324,36 @@
     display: none !important;
 }
 
-.stream-video.live {
+.stream-video.live:not(.cohost-view) {
     display: block !important;
     justify-content: initial !important;
     align-items: initial !important;
     text-align: initial !important;
 }
 
+.stream-video.live.cohost-view {
+    display: grid !important;
+    grid-template-columns: 1fr 1fr !important;
+    gap: 4px !important;
+    align-items: stretch !important;
+}
+
 .stream-video.live #remoteVideo {
     display: block !important;
+    width: 100% !important;
+    height: 100% !important;
+    object-fit: contain !important;
+    background: #000 !important;
     animation: slideIn 0.6s ease-in forwards !important;
+}
+
+.stream-video.live.cohost-view #remoteVideo,
+.stream-video.live.cohost-view #pipVideo {
+    width: 100% !important;
+    height: 100% !important;
+    object-fit: contain !important;
+    position: relative !important;
+    inset: auto !important;
 }
 
 @keyframes slideOut {

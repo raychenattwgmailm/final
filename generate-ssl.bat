@@ -24,7 +24,7 @@ echo 生成私鑰...
 openssl genrsa -out private-key.pem 2048
 
 echo 生成證書...
-openssl req -new -x509 -sha256 -key private-key.pem -out certificate.pem -days 365 -subj "/C=TW/ST=Taiwan/L=Taipei/O=VibeLo/OU=Development/CN=localhost"
+openssl req -new -x509 -sha256 -key private-key.pem -out certificate.pem -days 365 -subj "/C=TW/ST=Taiwan/L=Taipei/O=Live platform/OU=Development/CN=localhost"
 
 echo.
 echo ✅ SSL證書生成完成！

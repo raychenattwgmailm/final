@@ -4,12 +4,12 @@ function getBroadcasterIdFromUrl() {
     const urlBroadcasterId = urlParams.get('broadcaster');
     
     if (urlBroadcasterId) {
-        return urlBroadcasterId;
+        return String(urlBroadcasterId);
     }
     
     // 如果沒有URL參數，基於當前用戶生成ID
     if (currentUser && currentUser.id) {
-        return currentUser.id.toString(); // 直接使用用戶ID，不加前綴
+        return String(currentUser.id); // 直接使用用戶ID，不加前綴
     }
     
     // 最後備份：使用時間戳生成唯一ID
@@ -21,12 +21,6 @@ let myBroadcasterId = null;
 
 // 直播標題相關功能
 let currentStreamTitle = '';
-let titleSocket = null; // 專門用於標題更新的WebSocket連接
-window.titleSocket = null; // 讓其他模組可以透過 window 訪問
-let titleSocketReconnectAttempts = 0; // 重連嘗試次數
-let titleSocketReconnectTimer = null; // 重連計時器
-const MAX_RECONNECT_ATTEMPTS = 5; // 最多重連5次
-
 const FACE_API_LOCAL_MODEL_PATH = window.FACE_API_MODEL_BASE || '/weights';
 const FACE_API_CDN_MODEL_PATH = 'https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/weights';
 const GLASSES_IMAGE_PATH = 'images/glass.png';
@@ -111,7 +105,6 @@ function diagnoseLiveStreamIssue() {
     }
     
     console.log('2. WebSocket連接狀態:');
-    console.log('   - titleSocket:', titleSocket ? titleSocket.readyState : '未建立');
     console.log('   - streamingSocket:', window.streamingSocket ? window.streamingSocket.readyState : '未建立');
     
     console.log('3. 直播狀態:', window.isStreaming ? '直播中' : '未直播');
@@ -132,15 +125,7 @@ function diagnoseLiveStreamIssue() {
         });
     }
     
-    // 檢查登入API
-    fetch('/api/user/current')
-        .then(response => response.json())
-        .then(data => {
-            console.log('6. 服務器登入狀態:', data);
-        })
-        .catch(error => {
-            console.log('6. 服務器登入檢查失敗:', error);
-        });
+    console.log('6. 參與者:', currentUser ? currentUser.displayName : '未設定');
     
     console.log('=== 診斷完成 ===');
     
@@ -272,112 +257,6 @@ function handleMultiBroadcasterMessage(data) {
 }
 
 
-// 初始化標題WebSocket連接
-function initTitleWebSocket() {
-    // 檢查是否已經連接或正在連接
-    if (titleSocket && (titleSocket.readyState === WebSocket.OPEN || titleSocket.readyState === WebSocket.CONNECTING)) {
-        console.log('⚠️ titleSocket 已存在，跳過重複初始化');
-        return; 
-    }
-
-    // 檢查是否超過最大重連次數
-    if (titleSocketReconnectAttempts >= MAX_RECONNECT_ATTEMPTS) {
-        console.error('❌ titleSocket 重連次數已達上限，停止重連');
-        return;
-    }
-
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${protocol}//${window.location.host}`;
-    
-    console.log('🔌 初始化標題WebSocket連接:', wsUrl, `(第 ${titleSocketReconnectAttempts + 1} 次嘗試)`);
-    titleSocket = new WebSocket(wsUrl);
-    window.titleSocket = titleSocket;
-    
-    titleSocket.onopen = function() {
-        console.log('✅ 標題WebSocket已連接');
-        titleSocketReconnectAttempts = 0; // 重置重連計數
-        
-        // 初始化主播ID
-        if (!myBroadcasterId) {
-            myBroadcasterId = getBroadcasterIdFromUrl();
-        }
-        
-        console.log('主播ID:', myBroadcasterId);
-        
-        // 發送主播加入訊息
-        if (currentUser) {
-            titleSocket.send(JSON.stringify({
-                type: 'broadcaster_join',
-                broadcasterId: myBroadcasterId,
-                userInfo: {
-                    username: currentUser.username || currentUser.email || 'Anonymous',
-                    displayName: currentUser.displayName || currentUser.username || 'Anonymous'
-                }
-            }));
-        }
-    };
-    
-    // 處理來自 titleSocket 的消息，轉發給全域的處理器（例如 viewer.js 的 handleWebSocketMessage）
-    titleSocket.onmessage = function(event) {
-        try {
-            const data = JSON.parse(event.data);
-            console.log('[titleSocket] 收到消息:', data.type, data);
-
-            // 優先使用全域的 handleWebSocketMessage（viewer.js 提供）
-            if (typeof window.handleWebSocketMessage === 'function') {
-                window.handleWebSocketMessage(data);
-                return;
-            }
-
-            // 若沒有 handleWebSocketMessage，嘗試使用更專門的 handler
-            if (data.type === 'broadcaster_info' || data.type === 'title_update' || data.type === 'effect_update') {
-                if (typeof window.handleTitleUpdate === 'function' && data.type === 'title_update') {
-                    window.handleTitleUpdate(data);
-                    return;
-                }
-
-                if (typeof window.updateBroadcasterInfo === 'function' && data.type === 'broadcaster_info') {
-                    window.updateBroadcasterInfo(data.broadcasterInfo || { displayName: data.displayName || data.broadcaster });
-                    return;
-                }
-            }
-
-            console.log('[titleSocket] 無可用全域路由，消息類型:', data.type);
-        } catch (err) {
-            console.error('[titleSocket] 解析或處理消息失敗:', err);
-        }
-    };
-    
-    titleSocket.onclose = function(event) {
-        console.log('⚠️ 標題WebSocket連接已關閉', event.code, event.reason);
-        titleSocket = null; // 清除引用
-        window.titleSocket = null;
-        
-        // 清除舊的重連計時器
-        if (titleSocketReconnectTimer) {
-            clearTimeout(titleSocketReconnectTimer);
-            titleSocketReconnectTimer = null;
-        }
-        
-        // 只在未超過最大重連次數時才重連
-        if (titleSocketReconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
-            titleSocketReconnectAttempts++;
-            const delay = Math.min(3000 * titleSocketReconnectAttempts, 15000); // 漸進式延遲，最多15秒
-            console.log(`🔄 將在 ${delay/1000} 秒後重連 titleSocket (第 ${titleSocketReconnectAttempts} 次)`);
-            
-            titleSocketReconnectTimer = setTimeout(() => {
-                initTitleWebSocket();
-            }, delay);
-        } else {
-            console.error('❌ titleSocket 重連次數已達上限，停止重連');
-        }
-    };
-    
-    titleSocket.onerror = function(error) {
-        console.error('❌ 標題WebSocket連接錯誤:', error);
-    };
-}
-
 // 更新直播標題
 function updateStreamTitle() {
     const titleInput = document.getElementById('streamTitleInput');
@@ -400,21 +279,6 @@ function updateStreamTitle() {
 
                 myBroadcasterId = broadcasterId;
                 
-                // 使用專門的標題WebSocket發送更新
-                if (titleSocket && titleSocket.readyState === WebSocket.OPEN) {
-                    titleSocket.send(JSON.stringify({
-                        type: 'title_update',
-                        broadcasterId,
-                        title: currentStreamTitle,
-                        timestamp: Date.now()
-                    }));
-                    console.log('✅ 已通過titleSocket發送標題更新');
-                } else {
-                    console.warn('⚠️ titleSocket未連接，將僅通過streamingSocket發送');
-                    // 不在這裡重連，避免無限循環
-                }
-                
-                // 如果正在直播，也通過主要的streamingSocket發送
                 if (window.streamingSocket && window.streamingSocket.readyState === WebSocket.OPEN) {
                     window.streamingSocket.send(JSON.stringify({
                         type: 'title_update',
@@ -422,7 +286,9 @@ function updateStreamTitle() {
                         title: currentStreamTitle,
                         timestamp: Date.now()
                     }));
-                    console.log('✅ 已通過streamingSocket發送標題更新');
+                    console.log('✅ 已通過主要 WebSocket 發送標題更新');
+                } else {
+                    console.warn('⚠️ 主要 WebSocket 未連接，標題更新尚未發送');
                 }
             } else {
                 currentTitleDisplay.textContent = '目前標題: 未設定';
@@ -437,28 +303,6 @@ function onTitleInput() {
     clearTimeout(window.titleUpdateTimeout);
     window.titleUpdateTimeout = setTimeout(() => {
         updateStreamTitle();
-        // 立即廣播到觀眾端
-        const titleInput = document.getElementById('streamTitleInput');
-        if (titleInput && titleInput.value.trim()) {
-            const broadcasterId = myBroadcasterId || getBroadcasterIdFromUrl();
-            const payload = {
-                type: 'title_update',
-                broadcasterId,
-                title: titleInput.value.trim(),
-                timestamp: Date.now()
-            };
-            
-            // 通過兩個通道發送，確保到達
-            if (titleSocket && titleSocket.readyState === WebSocket.OPEN) {
-                titleSocket.send(JSON.stringify(payload));
-                console.log('⚡ 實時標題更新已發送 (titleSocket):', payload.title);
-            }
-            
-            if (window.streamingSocket && window.streamingSocket.readyState === WebSocket.OPEN) {
-                window.streamingSocket.send(JSON.stringify(payload));
-                console.log('⚡ 實時標題更新已發送 (streamingSocket):', payload.title);
-            }
-        }
     }, 300); // 300ms 防抖，更即時
 }
 
@@ -472,26 +316,6 @@ function handleTitleKeyPress(event) {
         clearTimeout(window.titleUpdateTimeout);
         updateStreamTitle();
         
-        // 確保主播名稱也通過titleSocket發送（包含 broadcasterId 與一致格式）
-        if (titleSocket && titleSocket.readyState === WebSocket.OPEN && currentUser) {
-            const broadcasterId = myBroadcasterId || getBroadcasterIdFromUrl();
-            titleSocket.send(JSON.stringify({
-                type: 'broadcaster_info',
-                broadcasterId,
-                // 向後相容：保留舊欄位 broadcaster（字串）
-                broadcaster: currentUser.username || currentUser.email || currentUser.displayName || 'Anonymous',
-                // 新格式：提供物件，便於觀眾端顯示
-                displayName: currentUser.displayName || currentUser.username || 'Anonymous',
-                broadcasterInfo: {
-                    displayName: currentUser.displayName || currentUser.username || 'Anonymous',
-                    avatarUrl: currentUser.avatarUrl || null
-                },
-                timestamp: Date.now()
-            }));
-            console.log('已通過titleSocket發送主播資訊到觀眾端:', currentUser.username || currentUser.email || currentUser.displayName);
-        }
-        
-        // 也通過主要的streamingSocket發送（如果存在）
         if (window.streamingSocket && window.streamingSocket.readyState === WebSocket.OPEN && currentUser) {
             const broadcasterId = myBroadcasterId || getBroadcasterIdFromUrl();
             window.streamingSocket.send(JSON.stringify({
@@ -523,12 +347,6 @@ window.sendTitleUpdate = function(title, broadcasterId = null) {
 
         let sent = false;
         
-        if (titleSocket && titleSocket.readyState === WebSocket.OPEN) {
-            titleSocket.send(JSON.stringify(payload));
-            console.log('[sendTitleUpdate] ✅ 已通過 titleSocket 發送:', payload.title);
-            sent = true;
-        }
-
         if (window.streamingSocket && window.streamingSocket.readyState === WebSocket.OPEN) {
             window.streamingSocket.send(JSON.stringify(payload));
             console.log('[sendTitleUpdate] ✅ 已通過 streamingSocket 發送:', payload.title);
@@ -550,108 +368,43 @@ window.sendTitleUpdate = function(title, broadcasterId = null) {
 
 // 檢查登入狀態
 async function checkLoginStatus() {
-    try {
-        // 檢查服務器登入狀態
-        const response = await fetch('/api/user/current');
-        const data = await response.json();
-        
-        if (data.success && data.user) {
-            currentUser = data.user;
-            isTestMode = false;
-            updateUserDisplay(currentUser);
-            enableBroadcastFeatures();
-            
-            // 不在這裡初始化 titleSocket，由 script.js 統一管理
-            console.log('✅ 用戶登入成功，等待 script.js 初始化連接');
-        } else {
-            currentUser = null;
-            isTestMode = false;
-            // 強制跳轉到登入頁面
-            forceLoginRedirect();
-        }
-    } catch (error) {
-        console.error('檢查登入狀態失敗:', error);
-        currentUser = null;
-        isTestMode = false;
-        // 網路錯誤時也強制跳轉到登入頁面
-        forceLoginRedirect();
+    const participant = window.participantStore && window.participantStore.require('host');
+    if (!participant) {
+        return false;
     }
+
+    currentUser = participant;
+    window.currentUser = participant;
+    updateUserDisplay(participant);
+    enableBroadcastFeatures();
+    console.log('✅ 主持人資訊已載入:', participant.displayName);
+    return true;
 }
 
 // 強制跳轉到登入頁面
 function forceLoginRedirect() {
     console.log('用戶未登入，強制跳轉到登入頁面');
     
-    // 保存當前頁面URL，登入後可以跳轉回來
-    sessionStorage.setItem('redirectAfterLogin', window.location.href);
-    
-    // 顯示登入提示訊息
-    if (typeof addMessage === 'function') {
-        addMessage('系統', '🔒 檢測到您尚未登入，即將跳轉到登入頁面...');
-    }
-    
-    // 顯示彈窗提示用戶
-    showLoginPermissionModal();
-    
-    // 延遲跳轉，讓用戶看到提示
-    setTimeout(() => {
-        window.location.href = '/login.html';
-    }, 2000);
+    window.location.replace('preview.html');
 }
 
 // 顯示需要登入的提示並禁用直播功能
 function showLoginRequired() {
     const userAvatar = document.getElementById('userAvatar');
-    const streamBtn = document.getElementById('streamBtn');
-    
     // 設置預設頭像，並添加點擊事件
     if (userAvatar) {
         userAvatar.innerHTML = '<i class="fas fa-user"></i>';
-        userAvatar.title = '點擊登入';
+        userAvatar.title = '點擊選擇身份';
         userAvatar.style.cursor = 'pointer';
         // 添加點擊事件直接跳轉到登入頁面
         userAvatar.onclick = function() {
-            window.location.href = '/login.html';
-        };
-    }
-    
-    // 禁用直播按鈕
-    if (streamBtn) {
-        streamBtn.disabled = true;
-        streamBtn.innerHTML = '<i class="fas fa-lock"></i> 請先登入';
-        streamBtn.onclick = function() {
-            window.location.href = '/login.html';
+            window.location.href = 'preview.html';
         };
     }
     
     // 顯示登入提示訊息
     if (typeof addMessage === 'function') {
-        addMessage('系統', '⚠️ 請先登入才能使用直播功能');
-    }
-}
-
-// 增強版toggleStream函數，包含登入驗證
-function secureToggleStream() {
-    // 檢查用戶是否已登入
-    if (!currentUser) {
-        window.location.href = '/login.html';
-        return;
-    }
-    
-    // 等待 script.js 加載完成
-    if (typeof toggleStream === 'function') {
-        toggleStream();
-    } else {
-        console.log('等待 script.js 加載...');
-        // 延遲重試，等待腳本加載
-        setTimeout(() => {
-            if (typeof toggleStream === 'function') {
-                toggleStream();
-            } else {
-                console.error('toggleStream 函數未找到');
-                showErrorModal('直播功能暫時無法使用，請重新整理頁面後再試。如果問題持續，請檢查網路連線。');
-            }
-        }, 1000);
+        addMessage('系統', '⚠️ 請先輸入名稱並選擇主持人身份');
     }
 }
 
@@ -781,29 +534,19 @@ function resetModalContent() {
         const messageElement = modal.querySelector('.modal-message');
         const buttons = modal.querySelector('.modal-buttons');
         
-        if (icon) icon.className = 'fas fa-user-lock';
-        if (title) title.textContent = '需要登入權限';
+        if (icon) icon.className = 'fas fa-user';
+        if (title) title.textContent = '請先選擇主持人身份';
         if (messageElement) {
             messageElement.innerHTML = `
-                您需要登入才能使用直播功能。
-                <br><br>
-                系統將在 2 秒後自動跳轉到登入頁面，您也可以點擊下方按鈕立即跳轉。
+                輸入名稱並選擇主持人後即可開始直播，不需要註冊帳號。
             `;
         }
         if (buttons) {
             buttons.innerHTML = `
-                <a href="/login.html" class="modal-btn primary">
-                    <i class="fas fa-sign-in-alt"></i>
-                    立即登入
+                <a href="preview.html" class="modal-btn primary">
+                    <i class="fas fa-user"></i>
+                    選擇身份
                 </a>
-                <a href="/register.html" class="modal-btn secondary">
-                    <i class="fas fa-user-plus"></i>
-                    免費註冊
-                </a>
-                <button onclick="enableTestMode()" class="modal-btn danger">
-                    <i class="fas fa-flask"></i>
-                    測試模式
-                </button>
             `;
         }
     }
@@ -903,137 +646,8 @@ function showSuccessModal(message) {
     }
 }
 
-// 實時檢測登入狀態變化
-let loginCheckInterval;
-function startLoginStatusMonitoring() {
-    // 每30秒檢查一次登入狀態
-    loginCheckInterval = setInterval(async () => {
-        try {
-            const response = await fetch('/api/user/current');
-            const data = await response.json();
-            
-            const wasLoggedIn = !!currentUser;
-            const isLoggedIn = data.success && data.user;
-            
-            if (!wasLoggedIn && isLoggedIn) {
-                // 用戶剛登入
-                currentUser = data.user;
-                isTestMode = false;
-                updateUserDisplay(currentUser);
-                enableBroadcastFeatures();
-                closeLoginModal(); // 關閉可能顯示的登入彈窗
-                
-                // 顯示歡迎消息
-                if (window.addMessage) {
-                    addMessage('系統', `🎉 歡迎回來，${currentUser.displayName}！現在可以開始直播了`);
-                }
-            } else if (wasLoggedIn && !isLoggedIn) {
-                // 用戶登出了
-                currentUser = null;
-                isTestMode = false;
-                showLoginRequired();
-                
-                if (window.addMessage) {
-                    addMessage('系統', '⚠️ 檢測到您已登出，直播功能已暫停');
-                }
-            }
-        } catch (error) {
-            console.error('檢查登入狀態失敗:', error);
-        }
-    }, 30000);
-}
-
-// 停止登入狀態監控
-function stopLoginStatusMonitoring() {
-    if (loginCheckInterval) {
-        clearInterval(loginCheckInterval);
-        loginCheckInterval = null;
-    }
-}
-
 // 啟用直播功能
 function enableBroadcastFeatures() {
-    const streamBtn = document.getElementById('streamBtn');
-    
-    if (streamBtn) {
-        streamBtn.disabled = false;
-        streamBtn.innerHTML = '<i class="fas fa-play-circle"></i> 開始直播';
-        // 交由集中註冊的事件監聽器處理，避免重複觸發
-        streamBtn.onclick = null;
-    }
-}
-
-// 啟用測試模式
-function enableTestMode() {
-    currentUser = testUser;
-    isTestMode = true;
-    
-    // 保存測試用戶到本地存儲
-    localStorage.setItem('testUser', JSON.stringify(testUser));
-    
-    updateUserDisplay(currentUser);
-    enableBroadcastFeatures();
-    closeLoginModal();
-    
-    // 顯示測試模式提示
-    showTestModeWarning();
-    
-    if (typeof addMessage === 'function') {
-        addMessage('系統', '🧪 已啟用測試模式，現在可以開始直播測試');
-    }
-}
-
-// 顯示測試模式警告
-function showTestModeWarning() {
-    const modal = document.getElementById('loginPermissionModal');
-    if (modal) {
-        const icon = modal.querySelector('.modal-icon i');
-        const title = modal.querySelector('.modal-title');
-        const messageElement = modal.querySelector('.modal-message');
-        const buttons = modal.querySelector('.modal-buttons');
-        
-        if (icon) icon.className = 'fas fa-flask';
-        if (title) title.textContent = '測試模式已啟用';
-        if (messageElement) {
-            messageElement.innerHTML = `
-                <div class="test-account-warning">
-                    <i class="fas fa-exclamation-triangle"></i>
-                    <strong>注意：</strong>您正在使用測試帳號模式。測試帳號無法登出，只能通過清除瀏覽器數據來重置。
-                    <br><br>
-                    測試模式僅用於功能測試，不建議在正式環境中使用。
-                </div>
-            `;
-        }
-        if (buttons) {
-            buttons.innerHTML = `
-                <button onclick="closeLoginModal()" class="modal-btn primary">
-                    <i class="fas fa-check"></i>
-                    我知道了
-                </button>
-                <button onclick="clearTestMode()" class="modal-btn danger">
-                    <i class="fas fa-trash"></i>
-                    清除測試數據
-                </button>
-            `;
-        }
-        
-        modal.classList.add('show');
-        document.body.style.overflow = 'hidden';
-    }
-}
-
-// 清除測試模式
-function clearTestMode() {
-    localStorage.removeItem('testUser');
-    currentUser = null;
-    isTestMode = false;
-    
-    showLoginRequired();
-    closeLoginModal();
-    
-    if (typeof addMessage === 'function') {
-        addMessage('系統', '🧹 測試模式已清除，請重新登入');
-    }
 }
 
 // 獲取當前直播標題
@@ -1043,22 +657,14 @@ function getCurrentStreamTitle() {
 
 // 用戶管理功能
 let currentUser = null;
-let isTestMode = false;
-const testUser = {
-    username: 'test_user',
-    displayName: '測試主播',
-    email: 'test@example.com',
-    id: 'test_123',
-    isTestAccount: true
-};
 
 // 切換用戶選單
 function toggleUserMenu() {
     console.log('toggleUserMenu 被調用');
     
-    // 如果沒有登入，直接跳轉到登入頁面
+    // 如果沒有選擇主持人身份，返回入口頁
     if (!currentUser) {
-        window.location.href = '/login.html';
+        window.location.href = 'preview.html';
         return;
     }
     
@@ -1097,7 +703,6 @@ function toggleUserMenu() {
     let menuContent = `
         <div class="menu-user-info">
             <div class="menu-user-name">${currentUserName}</div>
-            ${isTestMode ? '<div style="font-size: 0.8rem; color: #f59e0b;">測試模式</div>' : ''}
         </div>
         <a href="#" onclick="openStreamManagement(); event.preventDefault();" class="menu-link">
             <i class="fas fa-video"></i>
@@ -1113,22 +718,12 @@ function toggleUserMenu() {
         </a>
     `;
 
-    // 如果不是測試模式，顯示登出選項
-    if (!isTestMode) {
-        menuContent += `
-            <a href="#" onclick="logout(); event.preventDefault();" class="menu-link logout">
-                <i class="fas fa-sign-out-alt"></i>
-                登出
-            </a>
-        `;
-    } else {
-        menuContent += `
-            <a href="#" onclick="clearTestMode(); event.preventDefault();" class="menu-link logout">
-                <i class="fas fa-trash"></i>
-                清除測試數據
-            </a>
-        `;
-    }
+    menuContent += `
+        <a href="#" onclick="logout(); event.preventDefault();" class="menu-link logout">
+            <i class="fas fa-sign-out-alt"></i>
+            退出
+        </a>
+    `;
 
     menu.innerHTML = menuContent;
     
@@ -1241,26 +836,8 @@ function openStreamManagement() {
 }
 
 // 登出功能
-async function logout() {
-    try {
-        const response = await fetch('/logout', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            window.location.href = '/login.html';
-        } else {
-            showErrorModal('登出失敗：' + data.message);
-        }
-    } catch (error) {
-        console.error('登出失敗:', error);
-        showErrorModal('登出失敗，請稍後再試');
-    }
+function logout() {
+    window.participantStore.clear();
 }
 
 // 用戶載入已移至 script.js 的 initializeBroadcaster() 統一處理
@@ -1268,7 +845,7 @@ async function logout() {
 
 // 檢查關鍵函數是否已加載
 function checkScriptLoading() {
-    const requiredFunctions = ['toggleStream', 'toggleVideo', 'toggleAudio', 'shareScreen', 'toggleTabAudio'];
+    const requiredFunctions = ['toggleVideo', 'toggleAudio', 'shareScreen', 'toggleTabAudio'];
     const missingFunctions = requiredFunctions.filter(func => typeof window[func] !== 'function');
     
     if (missingFunctions.length > 0) {
@@ -1403,19 +980,6 @@ function setupModalEvents() {
 // 頁面卸載時清理
 window.addEventListener('beforeunload', function() {
     stopLoginStatusMonitoring();
-    
-    // 清除 titleSocket 重連計時器
-    if (titleSocketReconnectTimer) {
-        clearTimeout(titleSocketReconnectTimer);
-        titleSocketReconnectTimer = null;
-    }
-    
-    // 關閉 titleSocket 連接
-    if (titleSocket) {
-        titleSocket.close();
-        titleSocket = null;
-    }
-    
     console.log('🧹 頁面卸載，已清理所有連接');
 });
 
@@ -1949,7 +1513,7 @@ function ensureBroadcasterGlassesTracker(videoElement, container) {
         imagePath: GLASSES_IMAGE_PATH,
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -2022,7 +1586,7 @@ function ensureBroadcasterDogTracker(videoElement, container) {
         overlayImageAlt: '可愛狗狗特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -2131,7 +1695,7 @@ function ensureBroadcasterPingoTracker(videoElement, container) {
         overlayImageAlt: '皮鼓特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -2242,7 +1806,7 @@ function ensureBroadcasterSechTracker(videoElement, container) {
         overlayImageAlt: '世間特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -2353,7 +1917,7 @@ function ensureBroadcasterLaixiongTracker(videoElement, container) {
         overlayImageAlt: '賴兄特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -2464,7 +2028,7 @@ function ensureBroadcasterMaoZedTracker(videoElement, container) {
         overlayImageAlt: '毛主席特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -2575,7 +2139,7 @@ function ensureBroadcasterLaogaoTracker(videoElement, container) {
         overlayImageAlt: '老高特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -2686,7 +2250,7 @@ function ensureBroadcasterGuodongTracker(videoElement, container) {
         overlayImageAlt: '國棟特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -2797,7 +2361,7 @@ function ensureBroadcasterHuoguoTracker(videoElement, container) {
         overlayImageAlt: '火鍋特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -2908,7 +2472,7 @@ function ensureBroadcasterHsinchuTracker(videoElement, container) {
         overlayImageAlt: '新竹特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -3199,7 +2763,7 @@ function ensureBroadcasterCarTracker(videoElement, container) {
         overlayImageAlt: '車特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -3259,7 +2823,7 @@ function ensureBroadcasterCar2Tracker(videoElement, container) {
         overlayImageAlt: '上車特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -3361,7 +2925,7 @@ function ensureBroadcasterLookTracker(videoElement, container) {
         overlayImageAlt: '回答我特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -3442,7 +3006,7 @@ function ensureBroadcasterLumumuTracker(videoElement, container) {
         overlayImageAlt: '秀燕特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -3523,7 +3087,7 @@ function ensureBroadcasterChiikawaTracker(videoElement, container) {
         overlayImageAlt: '吉伊卡哇特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -3604,7 +3168,7 @@ function ensureBroadcasterCatTracker(videoElement, container) {
         overlayImageAlt: '哈基米特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -3685,7 +3249,7 @@ function ensureBroadcasterPolarTracker(videoElement, container) {
         overlayImageAlt: '北極熊特效',
         modelBasePath: FACE_API_LOCAL_MODEL_PATH,
         fallbackModelBasePath: FACE_API_CDN_MODEL_PATH,
-        detectionIntervalMs: 130,
+        detectionIntervalMs: 250,
         minConfidence: 0.5,
         flipHorizontal: false,
         modelPathFormat: FACE_API_MODEL_PATH_FORMAT,
@@ -4044,7 +3608,7 @@ console.log('✅ 所有特效函數已載入到全域範圍');
 
 // 檢查關鍵函數是否已加載
 function checkScriptLoading() {
-    const requiredFunctions = ['toggleStream', 'toggleVideo', 'toggleAudio', 'shareScreen', 'toggleTabAudio'];
+    const requiredFunctions = ['toggleVideo', 'toggleAudio', 'shareScreen', 'toggleTabAudio'];
     const missingFunctions = requiredFunctions.filter(func => typeof window[func] !== 'function');
     
     if (missingFunctions.length > 0) {

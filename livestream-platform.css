@@ -7,8 +7,9 @@
 body {
     font-family: 'Noto Sans TC', sans-serif;
     background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-    height: 100vh;
-    overflow: hidden;
+    min-height: 100vh;
+    overflow-x: hidden;
+    overflow-y: auto;
 }
 
 /* 頂部導航欄 */
@@ -205,73 +206,11 @@ body {
     margin-top: 80px;
     padding: 1rem;
     display: grid;
-    grid-template-columns: 250px 1fr 250px 350px;
+    grid-template-columns: minmax(0, 1fr) 250px 350px;
     gap: 1rem;
-    height: calc(100vh - 80px);
-    overflow: hidden;
-}
-
-/* 特效面板 */
-.effects-panel {
-    background: rgba(255, 255, 255, 0.95);
-    backdrop-filter: blur(10px);
-    border-radius: 20px;
-    border: 2px solid rgba(255, 255, 255, 0.5);
-    padding: 1.5rem;
-    box-shadow: 0 8px 32px rgba(0, 0, 0, 0.1), 
-                inset 0 1px 0 rgba(255, 255, 255, 0.8),
-                inset 0 -1px 0 rgba(255, 255, 255, 0.6);
-    height: 100%;
-    overflow-y: auto;
-}
-
-.effects-header {
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-    margin-bottom: 1.5rem;
-    color: #667eea;
-    font-weight: 600;
-}
-
-.effect-category {
-    margin-bottom: 1.5rem;
-}
-
-.effect-category h4 {
-    color: #667eea;
-    margin-bottom: 0.75rem;
-    font-size: 0.9rem;
-    display: flex;
-    align-items: center;
-    gap: 0.5rem;
-}
-
-.effect-grid {
-    display: grid;
-    grid-template-columns: repeat(2, 1fr);
-    gap: 0.5rem;
-}
-
-.effect-btn {
-    background: linear-gradient(135deg, #667eea, #764ba2);
-    color: white;
-    border: none;
-    padding: 0.75rem;
-    border-radius: 10px;
-    cursor: pointer;
-    font-size: 0.8rem;
-    text-align: center;
-    transition: all 0.3s ease;
-}
-
-.effect-btn:hover {
-    transform: translateY(-2px);
-    box-shadow: 0 4px 15px rgba(102, 126, 234, 0.3);
-}
-
-.effect-btn.active {
-    background: linear-gradient(135deg, #ff6b6b, #feca57);
+    min-height: calc(100vh - 80px);
+    padding-bottom: 2rem;
+    overflow: visible;
 }
 
 /* 控制面板 */
@@ -332,6 +271,19 @@ body {
     border-radius: 8px;
     cursor: pointer;
     transition: all 0.3s ease;
+    color: #667eea;
+}
+
+.btn-control[data-state="on"] {
+    background: linear-gradient(135deg, #4caf50, #45a049) !important;
+    border-color: #45a049 !important;
+    color: #fff !important;
+    box-shadow: 0 2px 10px rgba(76, 175, 80, 0.3);
+}
+
+.btn-control[data-state="off"] {
+    background: #fff;
+    border-color: #e5e7eb;
     color: #667eea;
 }
 
@@ -525,29 +477,38 @@ body {
     z-index: 1;
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    object-fit: contain;
 }
 
 .video-container.cohost-active {
     display: grid;
-    grid-template-columns: 1fr 1fr;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    grid-template-rows: auto;
+    align-items: start;
     gap: 4px;
     background: #111;
+    height: auto;
+    aspect-ratio: auto;
 }
 
 .video-container.cohost-active #localVideo,
 .video-container.cohost-active .cohost-video {
     width: 100%;
-    height: 100%;
+    height: auto;
     min-width: 0;
+    aspect-ratio: 16 / 9;
 }
 
 .video-container.cohost-active #localVideo {
+    grid-column: 1;
+    grid-row: 1;
     border-radius: 15px 0 0 15px;
 }
 
 .cohost-video {
     position: relative;
+    grid-column: 2;
+    grid-row: 1;
     z-index: 1;
     overflow: hidden;
     border-radius: 0 15px 15px 0;
@@ -555,9 +516,54 @@ body {
 }
 
 .cohost-video video {
+    position: absolute;
+    inset: 0;
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    object-fit: contain;
+}
+
+.cohost-camera-pip-wrapper {
+    position: absolute;
+    right: 12px;
+    bottom: 12px;
+    z-index: 5;
+    width: 28%;
+    min-width: 96px;
+    max-width: 220px;
+    aspect-ratio: 4 / 3;
+    overflow: hidden;
+    border: 2px solid rgba(255, 255, 255, 0.9);
+    border-radius: 10px;
+    background: #000;
+    box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45);
+}
+
+.cohost-camera-pip-wrapper video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+
+.video-container.cohost-active #localPipWrapper {
+    right: calc(50% + 12px) !important;
+    bottom: 12px !important;
+    width: 14% !important;
+    min-width: 96px !important;
+    max-width: 220px !important;
+    aspect-ratio: 4 / 3 !important;
+    overflow: hidden !important;
+}
+
+.video-container.cohost-active #localPipVideo {
+    width: 100% !important;
+    height: 100% !important;
+    object-fit: contain !important;
+}
+
+.video-container.cohost-active .cohost-end-btn {
+    top: 10px;
+    bottom: auto;
 }
 
 .cohost-invite-modal {
@@ -1294,8 +1300,10 @@ body {
                 inset 0 -1px 0 rgba(255, 255, 255, 0.6);
     display: flex;
     flex-direction: column;
-    height: 100%;
-    min-height: 500px; /* 確保有最小高度 */
+    height: calc(100vh - 120px);
+    min-height: 400px;
+    max-height: 760px;
+    overflow: hidden;
 }
 
 .chat-header {
@@ -1326,6 +1334,7 @@ body {
 
 .chat-messages {
     flex: 1;
+    min-height: 0;
     overflow-y: auto;
     overflow-x: hidden;
     padding: 1rem;
@@ -1336,6 +1345,42 @@ body {
     /* 強制滾動條可見 */
     scrollbar-width: thin;
     scrollbar-color: #667eea #f8f9fa;
+}
+
+.video-fullscreen-btn {
+    position: absolute;
+    top: 0.75rem;
+    right: 0.75rem;
+    z-index: 20;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 40px;
+    height: 40px;
+    border: 0;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.65);
+    color: #fff;
+    cursor: pointer;
+    opacity: 0.85;
+    transition: opacity 0.2s ease, background 0.2s ease;
+}
+
+.video-fullscreen-btn:hover {
+    background: rgba(0, 0, 0, 0.85);
+    opacity: 1;
+}
+
+.video-container:fullscreen,
+.video-container:-webkit-full-screen {
+    width: 100vw;
+    height: 100vh;
+    max-width: none;
+    aspect-ratio: auto;
+    margin: 0;
+    overflow: hidden;
+    border-radius: 0;
+    background: #000;
 }
 
 /* WebKit 滾動條樣式 */
@@ -1501,7 +1546,7 @@ body {
 }
 
 /* 響應式設計 */
-@media (max-width: 1400px) {
+@media (max-width: 1100px) {
     .main-content {
         grid-template-columns: 1fr;
         gap: 1rem;
@@ -1509,21 +1554,19 @@ body {
         overflow-y: auto;
     }
 
-    .effects-panel, .control-panel, .stream-area, .chat-panel {
+    .control-panel, .stream-area {
         height: auto;
+    }
+
+    .chat-panel {
+        height: 500px;
+        min-height: 0;
+        max-height: none;
     }
 }
 
-/* 特效按鈕活躍狀態 */
-.effect-btn.active {
-    background: linear-gradient(135deg, #667eea, #764ba2) !important;
-    color: white !important;
-    transform: scale(1.05);
-    box-shadow: 0 4px 15px rgba(102, 126, 234, 0.4);
-}
-
 .btn-control.active {
-    background: linear-gradient(135deg, #4CAF50, #45a049) !important;
+    background: linear-gradient(135deg, #4caf50, #45a049) !important;
     color: white !important;
     box-shadow: 0 2px 10px rgba(76, 175, 80, 0.3);
 }
@@ -1718,32 +1761,6 @@ body {
 
 .modal-btn:hover i {
     transform: scale(1.1);
-}
-
-/* 視頻特效按鈕樣式增強 */
-.effect-btn.active {
-    background: linear-gradient(135deg, #4CAF50 0%, #45a049 100%) !important;
-    box-shadow: 0 6px 20px rgba(76, 175, 80, 0.4) !important;
-    transform: translateY(-1px);
-    position: relative;
-}
-
-.effect-btn.active::after {
-    content: '✓';
-    position: absolute;
-    top: 5px;
-    right: 5px;
-    background: rgba(255, 255, 255, 0.9);
-    color: #4CAF50;
-    border-radius: 50%;
-    width: 16px;
-    height: 16px;
-    font-size: 10px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-weight: bold;
-    z-index: 1;
 }
 
 .glasses-overlay,
@@ -2257,30 +2274,4 @@ body {
 
 .modal-btn:hover i {
     transform: scale(1.1);
-}
-
-/* 視頻特效按鈕樣式增強 */
-.effect-btn.active {
-    background: linear-gradient(135deg, #4CAF50 0%, #45a049 100%) !important;
-    box-shadow: 0 6px 20px rgba(76, 175, 80, 0.4) !important;
-    transform: translateY(-1px);
-    position: relative;
-}
-
-.effect-btn.active::after {
-    content: '✓';
-    position: absolute;
-    top: 5px;
-    right: 5px;
-    background: rgba(255, 255, 255, 0.9);
-    color: #4CAF50;
-    border-radius: 50%;
-    width: 16px;
-    height: 16px;
-    font-size: 10px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-weight: bold;
-    z-index: 1;
 }

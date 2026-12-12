@@ -3,16 +3,17 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VibeLo - 直播平台</title>
+    <title>Live platform - 直播平台</title>
     
     <!-- Favicon -->
-    <link rel="icon" type="image/png" href="images/vibelo-logo.png">
-    <link rel="shortcut icon" type="image/png" href="images/vibelo-logo.png">
+    <link rel="icon" type="image/svg+xml" href="images/live-platform-logo.svg">
+    <link rel="shortcut icon" type="image/svg+xml" href="images/live-platform-logo.svg">
     
     <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
     
     <!-- 自動跳轉到預覽頁面 -->
+    <script src="participant.js"></script>
     <script>
         // 檢查是否為根路徑訪問（只檢查 / 路徑）
         if (window.location.pathname === '/') {
@@ -732,40 +733,12 @@
     </style>
 </head>
 <body>
-    <!-- 頂部導航欄 -->
-    <nav class="navbar">
-        <div class="nav-container">
-            <a href="index.html" class="logo">
-                <img src="images/vibelo-logo.png" alt="VibeLo" style="height: 40px; width: auto;">
-            </a>
-            
-            <div class="nav-links">
-                <a href="index.html" class="nav-link active">首頁</a>
-                <a href="browse.html" class="nav-link">瀏覽直播</a>
-                <a href="livestream_platform.html" class="nav-link">開始直播</a>
-                <a href="about.html" class="nav-link">關於</a>
-            </div>
-            
-            <div class="user-menu">
-                <a href="livestream_platform.html" class="start-stream-btn">
-                    <i class="fas fa-video"></i>
-                    開始直播
-                </a>
-                <div class="user-avatar" id="userAvatar" onclick="toggleUserMenu()">
-                    <i class="fas fa-user"></i>
-                </div>
-            </div>
-        </div>
-    </nav>
-
-    <!-- 主要內容 -->
     <main class="main-content">
-        <!-- 歡迎區塊 -->
         <section class="welcome-section">
             <div class="welcome-content">
                 <div class="welcome-text">
-                    <h1>歡迎來到 <span style="color: #667eea;">VibeLo</span></h1>
-                    <p>專業的直播平台，讓您的創意與世界分享。開始您的直播之旅，與觀眾建立更深層的連結。</p>
+                    <h1>歡迎來到 <span style="color: #667eea;">Live platform</span></h1>
+                    <p>請選擇您要以主持人開播，或以觀眾身份觀看直播。</p>
                     <div class="quick-actions">
                         <a href="livestream_platform.html" class="action-btn">
                             <i class="fas fa-video"></i>
@@ -779,66 +752,17 @@
                 </div>
                 <div class="welcome-stats">
                     <div class="stat-item">
-                        <div class="stat-number" id="totalStreams">0</div>
+                        <div class="stat-number" id="totalStreams" aria-live="polite">--</div>
                         <div class="stat-label">進行中直播</div>
                     </div>
                     <div class="stat-item">
-                        <div class="stat-number" id="totalViewers">0</div>
+                        <div class="stat-number" id="totalViewers" aria-live="polite">--</div>
                         <div class="stat-label">線上觀眾</div>
                     </div>
                     <div class="stat-item">
-                        <div class="stat-number">24/7</div>
+                        <div class="stat-number" id="totalInteractions" aria-live="polite">--</div>
                         <div class="stat-label">即時互動</div>
                     </div>
-                </div>
-            </div>
-        </section>
-
-        <!-- 功能介紹區 -->
-        <section class="features-section">
-            <h2 class="section-title">平台功能</h2>
-            <div class="features-grid">
-                <div class="feature-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-broadcast-tower"></i>
-                    </div>
-                    <h3>高品質直播</h3>
-                    <p>支援高清畫質直播，提供穩定的串流服務，讓您的內容以最佳品質呈現給觀眾。</p>
-                    <a href="livestream_platform.html" class="feature-btn">開始直播</a>
-                </div>
-                
-                <div class="feature-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-comments"></i>
-                    </div>
-                    <h3>即時互動</h3>
-                    <p>即時聊天室功能，與觀眾進行零延遲互動，建立更親密的社群連結。</p>
-                    <a href="browse.html" class="feature-btn">體驗互動</a>
-                </div>
-                
-                <div class="feature-card">
-                    <div class="feature-icon">
-                        <i class="fas fa-chart-line"></i>
-                    </div>
-                    <h3>數據分析</h3>
-                    <p>詳細的觀看數據和分析報告，幫助您了解觀眾喜好，優化直播內容。</p>
-                    <a href="livestream_platform.html" class="feature-btn">查看數據</a>
-                </div>
-            </div>
-        </section>
-
-        <!-- 正在直播區 -->
-        <section class="activity-section">
-            <div class="activity-header">
-                <h2>🔴 正在直播</h2>
-                <a href="#" class="view-all-btn" onclick="refreshLiveStreams()">
-                    <i class="fas fa-sync-alt"></i> 重新整理
-                </a>
-            </div>
-            <div class="activity-grid" id="liveStreamsGrid">
-                <div class="loading-indicator">
-                    <i class="fas fa-spinner fa-spin"></i>
-                    <p>正在檢查直播狀態...</p>
                 </div>
             </div>
         </section>
@@ -847,20 +771,14 @@
 
     <script>
         // 載入用戶資訊
-        async function loadUserInfo() {
-            try {
-                const response = await fetch('/api/user');
-                const data = await response.json();
-                
-                if (data.success && data.user) {
-                    const userAvatar = document.getElementById('userAvatar');
-                    if (userAvatar) {
-                        userAvatar.innerHTML = data.user.displayName.charAt(0).toUpperCase();
-                        userAvatar.title = data.user.displayName;
-                    }
+        function loadUserInfo() {
+            const participant = window.participantStore && window.participantStore.get();
+            if (participant) {
+                const userAvatar = document.getElementById('userAvatar');
+                if (userAvatar) {
+                    userAvatar.innerHTML = participant.displayName.charAt(0).toUpperCase();
+                    userAvatar.title = participant.displayName;
                 }
-            } catch (error) {
-                console.error('載入用戶資訊失敗:', error);
             }
         }
 
@@ -873,9 +791,9 @@
                 return;
             }
             
-            // 如果頭像顯示的是預設圖標（訪客模式），直接跳轉到登入頁面
+            // 如果沒有參與者資料，返回入口頁
             if (userAvatar.innerHTML.includes('fa-user') && !userAvatar.title) {
-                window.location.href = 'login.html';
+                window.location.href = 'preview.html';
                 return;
             }
             
@@ -967,63 +885,67 @@
         }
 
         // 登出功能
-        async function logout() {
-            try {
-                await fetch('/logout', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    }
-                });
-            } catch (error) {
-                console.error('登出請求失敗:', error);
-            }
-            
-            localStorage.removeItem('currentUser');
-            window.location.href = 'preview.html';
+        function logout() {
+            window.participantStore.clear();
         }
 
 
         // 更新統計數據
-        function updateStats() {
-            // 模擬統計數據
-            document.getElementById('totalStreams').textContent = Math.floor(Math.random() * 50) + 10;
-            document.getElementById('totalViewers').textContent = Math.floor(Math.random() * 1000) + 500;
+        async function updateStats() {
+            const statElements = {
+                totalStreams: document.getElementById('totalStreams'),
+                totalViewers: document.getElementById('totalViewers'),
+                totalInteractions: document.getElementById('totalInteractions')
+            };
+
+            try {
+                const response = await fetch('/api/live-streams');
+                if (!response.ok) {
+                    throw new Error(`統計請求失敗: HTTP ${response.status}`);
+                }
+
+                const data = await response.json();
+                if (!data.success) {
+                    throw new Error(data.message || '無法載入直播統計');
+                }
+
+                const counts = {
+                    totalStreams: data.totalStreams,
+                    totalViewers: data.totalViewers,
+                    totalInteractions: data.totalInteractions
+                };
+
+                for (const [key, element] of Object.entries(statElements)) {
+                    const count = counts[key];
+                    if (!element || !Number.isInteger(count) || count < 0) {
+                        throw new Error(`統計資料無效: ${key}`);
+                    }
+                    element.textContent = count.toLocaleString();
+                }
+            } catch (error) {
+                console.error('更新首頁統計失敗:', error);
+                Object.values(statElements).forEach(element => {
+                    if (element) {
+                        element.textContent = '--';
+                    }
+                });
+            }
         }
 
-        // 檢查認證狀態
-        async function checkAuth() {
-            try {
-                const response = await fetch('/api/user');
-                const data = await response.json();
-                
-                if (!data.success || !data.user) {
-                    // 如果未登入，允許訪客模式，不跳轉
-                    console.log('訪客模式');
-                    return;
-                }
-                
-                // 同步本地存儲
-                localStorage.setItem('currentUser', JSON.stringify(data.user));
-            } catch (error) {
-                console.error('檢查認證狀態失敗:', error);
-                // 允許訪客模式，不跳轉
-                console.log('訪客模式');
+        function checkAuth() {
+            const participant = window.participantStore && window.participantStore.get();
+            if (!participant) {
+                window.location.replace('preview.html');
             }
         }
 
         // 頁面載入時執行
         document.addEventListener('DOMContentLoaded', () => {
             checkAuth();
-            loadUserInfo();
             updateStats();
-            loadLiveStreams();
             
-            // 每30秒更新一次統計數據和直播狀態
-            setInterval(() => {
-                updateStats();
-                loadLiveStreams();
-            }, 30000);
+            // 每30秒更新一次統計數據
+            setInterval(updateStats, 30000);
         });
 
         // 載入直播列表
@@ -1151,7 +1073,7 @@
             if (navigator.share) {
                 navigator.share({
                     title: `觀看 ${displayName} 的直播`,
-                    text: `${displayName} 正在 VibeLo 平台直播！`,
+                    text: `${displayName} 正在 Live platform 平台直播！`,
                     url: streamUrl
                 });
             } else {

@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="310" height="74" viewBox="0 0 310 74" role="img" aria-labelledby="title">
+  <title id="title">Live platform</title>
+  <defs>
+    <linearGradient id="brand" x1="0" x2="1">
+      <stop offset="0" stop-color="#542b78"/>
+      <stop offset="1" stop-color="#00b9d6"/>
+    </linearGradient>
+  </defs>
+  <text x="8" y="52" fill="url(#brand)" font-family="Arial, Helvetica, sans-serif" font-size="42" font-weight="700" letter-spacing="-1">Live platform</text>
+</svg>

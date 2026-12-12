@@ -19,6 +19,7 @@ class ChatSystem {
         this.sendButton = null;
         this.isConnected = false;
         this.messageQueue = [];
+        this.socketHandlers = null;
         
         // DOM 選擇器
         this.selectors = {
@@ -161,29 +162,8 @@ class ChatSystem {
         console.log('[ChatSystem] 用戶角色:', this.isStreamer ? 'broadcaster' : 'viewer');
         console.log('[ChatSystem] 用戶名:', this.username);
         
-        // 先移除舊的事件監聽器（如果存在），避免重複監聽
-        if (this.messageHandler) {
-            this.socket.removeEventListener('message', this.messageHandler);
-            console.log('[ChatSystem] 已移除舊的 message 事件監聽器');
-        }
-        
-        // 立即檢查連接狀態並設置
-        if (this.socket.readyState === WebSocket.OPEN) {
-            this.isConnected = true;
-            console.log('[ChatSystem] WebSocket已連接，發送身份識別');
-            this.sendIdentification();
-        } else {
-            console.log('[ChatSystem] WebSocket尚未連接，等待連接');
-            this.socket.addEventListener('open', () => {
-                console.log('[ChatSystem] WebSocket連接完成，發送身份識別');
-                this.isConnected = true;
-                this.sendIdentification();
-                this.processMessageQueue();
-            });
-        }
-        
-        // 處理排隊的訊息
-        this.processMessageQueue();
+        this.removeSocketHandlers();
+        const socket = this.socket;
         
         // 監聽訊息 - 添加事件監聽器而不是替換
         const handleChatMessage = (event) => {
@@ -196,20 +176,61 @@ class ChatSystem {
             }
         };
         
-        // 儲存處理器以便稍後移除
+        const handleOpen = () => {
+            if (this.socket !== socket) return;
+            console.log('[ChatSystem] WebSocket連接完成，發送身份識別');
+            this.isConnected = true;
+            this.sendIdentification();
+            this.processMessageQueue();
+        };
+        const handleClose = () => {
+            if (this.socket === socket) this.isConnected = false;
+        };
+        const handleError = () => {
+            if (this.socket === socket && socket.readyState !== WebSocket.OPEN) {
+                this.isConnected = false;
+            }
+        };
+
         this.messageHandler = handleChatMessage;
-        
-        // 添加聊天訊息處理器（保持原有處理器）
-        this.socket.addEventListener('message', handleChatMessage);
+        this.socketHandlers = { socket, handleOpen, handleClose, handleError };
+        socket.addEventListener('message', handleChatMessage);
+        socket.addEventListener('open', handleOpen);
+        socket.addEventListener('close', handleClose);
+        socket.addEventListener('error', handleError);
         console.log('[ChatSystem] 已添加新的 message 事件監聽器');
         
+        if (socket.readyState === WebSocket.OPEN) {
+            this.isConnected = true;
+            console.log('[ChatSystem] WebSocket已連接，發送身份識別');
+            this.sendIdentification();
+            this.processMessageQueue();
+        } else {
+            this.isConnected = false;
+            console.log('[ChatSystem] WebSocket尚未連接，等待連接');
+        }
+
         // 設置一個標記，表示 ChatSystem 已經準備好處理消息
         this.isReady = true;
         console.log('[ChatSystem] 標記為已準備好');
     }
+
+    removeSocketHandlers() {
+        if (!this.socketHandlers) return;
+
+        const { socket, handleOpen, handleClose, handleError } = this.socketHandlers;
+        socket.removeEventListener('open', handleOpen);
+        socket.removeEventListener('close', handleClose);
+        socket.removeEventListener('error', handleError);
+        if (this.messageHandler) {
+            socket.removeEventListener('message', this.messageHandler);
+        }
+        this.socketHandlers = null;
+        this.messageHandler = null;
+    }
     
     sendIdentification() {
-        if (!this.isConnected || !this.socket) {
+        if (!this.isConnected || !this.socket || this.socket.readyState !== WebSocket.OPEN) {
             console.warn('[ChatSystem] 無法發送身份識別：未連接');
             return;
         }
@@ -282,9 +303,6 @@ class ChatSystem {
             
             this.sendButton.addEventListener('click', clickHandler);
             console.log('[ChatSystem] 已綁定按鈕點擊事件');
-            
-            // 同時設置onclick作為備用（防止其他代碼干擾）
-            this.sendButton.onclick = clickHandler;
         } else {
             console.error('[ChatSystem] 無法綁定點擊事件：sendButton為空');
         }
@@ -388,7 +406,7 @@ class ChatSystem {
         
         console.log('[ChatSystem] 準備發送消息:', message);
         
-        if (this.isConnected && this.socket) {
+        if (this.isConnected && this.socket && this.socket.readyState === WebSocket.OPEN) {
             try {
                 this.socket.send(JSON.stringify(message));
                 console.log('[ChatSystem] 已成功發送訊息到WebSocket:', message);
@@ -407,6 +425,7 @@ class ChatSystem {
             console.error('[ChatSystem] socket:', this.socket);
             
             // 離線時加入隊列
+            this.isConnected = false;
             this.messageQueue.push(message);
             this.addSystemMessage('離線中，訊息將在連線後發送');
         }
@@ -461,6 +480,8 @@ class ChatSystem {
             console.error('[ChatSystem] 聊天容器未找到！');
             return;
         }
+        const shouldFollowNewMessages =
+            this.chatContainer.scrollHeight - this.chatContainer.scrollTop - this.chatContainer.clientHeight <= 24;
         
         // 過濾掉連線相關的系統訊息
         if (data.role === 'system' && data.message) {
@@ -512,7 +533,9 @@ class ChatSystem {
         `;
         
         this.chatContainer.appendChild(messageDiv);
-        this.scrollToBottom();
+        if (shouldFollowNewMessages) {
+            this.scrollToBottom();
+        }
         
         console.log('已顯示訊息:', data.username, ':', data.message);
 
@@ -616,7 +639,11 @@ class ChatSystem {
     }
     
     processMessageQueue() {
-        if (!this.isConnected || !this.socket) return;
+        if (!this.socket || this.socket.readyState !== WebSocket.OPEN) {
+            this.isConnected = false;
+            return;
+        }
+        this.isConnected = true;
         
         while (this.messageQueue.length > 0) {
             const message = this.messageQueue.shift();
@@ -641,10 +668,7 @@ class ChatSystem {
     }
     
     destroy() {
-        // 移除事件監聽器（如果使用共享WebSocket）
-        if (this.socket && this.messageHandler) {
-            this.socket.removeEventListener('message', this.messageHandler);
-        }
+        this.removeSocketHandlers();
         
         // 如果是聊天系統自行建立的 WebSocket，則關閉
         if (this.socket && this.ownsSocket) {
@@ -656,7 +680,6 @@ class ChatSystem {
         }
         
         this.socket = null;
-        this.messageHandler = null;
         this.isConnected = false;
         this.ownsSocket = false;
     }
@@ -681,10 +704,7 @@ class ChatSystem {
         
         console.log('[ChatSystem] 設置新的WebSocket連接');
         
-        // 清理舊連線事件
-        if (this.socket && this.messageHandler) {
-            this.socket.removeEventListener('message', this.messageHandler);
-        }
+        this.removeSocketHandlers();
         
         // 若舊連線由聊天系統建立，則關閉
         if (this.socket && this.ownsSocket) {
@@ -699,11 +719,6 @@ class ChatSystem {
         this.ownsSocket = false;
         this.isConnected = this.socket.readyState === WebSocket.OPEN;
         this.setupWebSocketHandlers();
-        
-        // 如果連接已經開啟，發送身份識別
-        if (this.socket.readyState === WebSocket.OPEN) {
-            this.sendIdentification();
-        }
     }
 }
 

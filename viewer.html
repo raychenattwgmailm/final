@@ -3,11 +3,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>觀看直播 - VibeLo</title>
+    <title>觀看直播 - Live platform</title>
     
     <!-- Favicon -->
-    <link rel="icon" type="image/png" href="images/vibelo-logo.png">
-    <link rel="shortcut icon" type="image/png" href="images/vibelo-logo.png">
+    <link rel="icon" type="image/svg+xml" href="images/live-platform-logo.svg">
+    <link rel="shortcut icon" type="image/svg+xml" href="images/live-platform-logo.svg">
     
             <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@300;400;500;600;700&display=swap" rel="stylesheet">
             <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
@@ -55,18 +55,14 @@
     <nav class="navbar">
         <div class="nav-container">
             <a href="index.html" class="logo">
-                <img src="images/vibelo-logo.png" alt="VibeLo" style="height: 45px; width: auto;">
+                <img src="images/live-platform-logo.svg" alt="Live platform" style="height: 45px; width: auto;">
                 
             </a>
             
             <div class="nav-links">
-                <a href="index.html" class="nav-link">首頁</a>
-                <a href="browse.html" class="nav-link">瀏覽直播</a>
                 <a href="#" class="top-up-btn" onclick="openTopUpModal()">
-                    <i class="fas fa-coins"></i> 儲值中心
+                    <i class="fas fa-coins"></i> 儲值
                 </a>
-                <a href="livestream_platform.html" class="nav-link">開始直播</a>
-                <a href="contact.html" class="nav-link">聯絡我們</a>
             </div>
 
             <button class="mobile-menu-toggle" id="mobileMenuToggle" 
@@ -84,10 +80,7 @@
 
             <!-- 移動端下拉菜單 -->
             <div class="mobile-nav" id="mobileNav">
-                <a href="index.html" class="nav-link">首頁</a>
-                <a href="livestream_platform.html" class="nav-link">開始直播</a>
-                <a href="viewer.html" class="nav-link active">觀看直播</a>
-                <a href="contact.html" class="nav-link">聯絡我們</a>
+                <a href="#" class="top-up-btn" onclick="openTopUpModal()">儲值</a>
             </div>
         </div>
     </nav>
@@ -96,19 +89,23 @@
     <div class="viewer-container">
         <!-- 禮物側邊欄 -->
         <div class="gift-sidebar">
-            <button class="gift-btn" onclick="sendGift('heart')" title="送愛心">
+            <div class="wallet-balance" id="walletBalance" aria-live="polite">
+                <i class="fas fa-coins"></i>
+                <span>餘額：<strong id="walletBalanceAmount">0</strong> 幣</span>
+            </div>
+            <button class="gift-btn" data-gift-type="heart" onclick="sendGift('heart')" title="送愛心">
                 <i class="fas fa-heart" style="color: #ff4d4d; font-size: 24px;"></i>
                 <span class="gift-price">免費</span>
             </button>
-            <button class="gift-btn" onclick="sendGift('rocket')" title="送火箭">
+            <button class="gift-btn" data-gift-type="rocket" onclick="sendGift('rocket')" title="送火箭">
                 <i class="fas fa-rocket" style="color: #3498db; font-size: 24px;"></i>
                 <span class="gift-price">100幣</span>
             </button>
-            <button class="gift-btn" onclick="sendGift('diamond')" title="送鑽石">
+            <button class="gift-btn" data-gift-type="diamond" onclick="sendGift('diamond')" title="送鑽石">
                 <i class="fas fa-gem" style="color: #9b59b6; font-size: 24px;"></i>
                 <span class="gift-price">500幣</span>
             </button>
-            <button class="gift-btn" onclick="sendGift('car')" title="送跑車">
+            <button class="gift-btn" data-gift-type="car" onclick="sendGift('car')" title="送跑車">
                 <i class="fas fa-car" style="color: #f1c40f; font-size: 24px;"></i>
                 <span class="gift-price">1000幣</span>
             </button>
@@ -129,6 +126,24 @@
                        preload="metadata"
                        style="display: none;"></video>
                 <div id="videoOverlayChat" class="video-overlay-chat" aria-live="polite"></div>
+                <div class="video-player-controls" role="group" aria-label="播放器尺寸控制">
+                    <button type="button" class="video-player-control" id="theaterModeBtn"
+                            aria-label="劇院模式" aria-pressed="false" title="劇院模式">
+                        <i class="fas fa-expand-alt" aria-hidden="true"></i>
+                    </button>
+                    <button type="button" class="video-player-control" id="fullscreenBtn"
+                            aria-label="全螢幕觀看" aria-pressed="false" title="全螢幕觀看">
+                        <i class="fas fa-expand" aria-hidden="true"></i>
+                    </button>
+                    <button type="button" class="video-player-control" id="chatOverlayToggleBtn"
+                            aria-label="隱藏嵌入聊天室" aria-pressed="true" title="隱藏嵌入聊天室" hidden>
+                        <i class="fas fa-comments" aria-hidden="true"></i>
+                    </button>
+                    <button type="button" class="video-player-control" id="remoteAudioToggleBtn"
+                            aria-label="開啟聲音" aria-pressed="false" title="開啟聲音" hidden>
+                        <i class="fas fa-volume-mute" aria-hidden="true"></i>
+                    </button>
+                </div>
                 <div class="play-prompt" id="playPrompt" onclick="enableAutoplay()" style="display: none;">
                     <i class="fas fa-play"></i> 點擊開始觀看
                 </div>
@@ -193,11 +208,6 @@
     </div>
 
             <!-- JavaScript 文件 -->
-            <script src="viewer-preload-fix.js"></script>
-            <script src="network-monitor.js"></script>
-            <script src="viewer-connection-diagnostic.js"></script>
-            <script src="viewer-connection-helper.js"></script>
-            <script src="viewer-initial-state-fix.js"></script>
     <!-- 禮物特效容器 -->
     <div id="giftEffectContainer" class="gift-effect-container"></div>
 
@@ -231,10 +241,6 @@
         </div>
     </div>
 
-            <script src="viewer-stream-fix.js"></script>
-            <script src="webrtc-sync-fix.js"></script>
-            <script src="immediate-fix.js"></script>
-            <script src="webrtc-blackscreen-fix.js"></script>
             <script src="chat-system.js"></script>
             <script>
                 window.FACE_API_MODEL_BASE = 'webrtc-filters-tutorial-master/public/weights';
@@ -246,13 +252,10 @@
             <script src="webrtc-filters-tutorial-master/public/lib/face-api.min.js"></script>
             <script src="glasses-tracker.js"></script>
             <script src="viewer-effects.js"></script>
+            <script src="connection-core.js"></script>
+            <script src="participant.js"></script>
             <script src="viewer.js"></script>
-            <script src="webrtc-diagnostics.js"></script>
-            <script src="connection-test.js"></script>
-            <script src="viewer-debug.js"></script>
             <script src="music-stream-fix.js"></script>
-            <script src="viewer-audio-reconnect.js"></script>
-            <script src="viewer-refresh-audio-fix.js"></script>
     
     <!-- 錯誤處理腳本 -->
     <script>

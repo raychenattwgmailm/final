@@ -1,290 +1,91 @@
-# 🚀 WebRTC 直播平台部署指南
+# Live platform
 
-## 📋 系統需求
+基於 Node.js、Express、WebSocket 與 WebRTC 的即時直播平台。
 
-- **Node.js**: 14.0.0 或以上版本
-- **瀏覽器**: Chrome 60+, Firefox 55+, Safari 11+, Edge 79+
-- **網路**: 穩定的網路連接（建議有公網IP或使用內網穿透）
+## 功能
 
-## 🛠️ 安裝步驟
+- 主播端攝影機、麥克風與螢幕分享
+- 多主播及觀眾列表
+- WebRTC 即時視訊與音訊
+- 即時聊天室、禮物與視訊特效
+- 使用 SQLite 儲存聊天紀錄
 
-### 1. 安裝 Node.js
+## 系統需求
 
-#### Windows
-1. 前往 [Node.js 官網](https://nodejs.org/)
-2. 下載 LTS 版本
-3. 執行安裝程式，按照提示完成安裝
+- Node.js 18 或以上
+- 支援 WebRTC 的現代瀏覽器
+- HTTPS 或 localhost；攝影機、麥克風及部分 WebRTC 功能需要安全上下文
 
-#### macOS
-```bash
-# 使用 Homebrew
-brew install node
-
-# 或下載安裝包
-# https://nodejs.org/
-```
-
-#### Linux (Ubuntu/Debian)
-```bash
-curl -fsSL https://deb.nodesource.com/setup_lts.x | sudo -E bash -
-sudo apt-get install -y nodejs
-```
-
-#### Linux (CentOS/RHEL)
-```bash
-curl -fsSL https://rpm.nodesource.com/setup_lts.x | sudo bash -
-sudo yum install -y nodejs
-```
-
-### 2. 下載專案
-
-```bash
-# 方法1: 直接下載
-# 下載所有文件到同一個資料夾
-
-# 方法2: 使用 Git (如果有 Git 倉庫)
-git clone https://github.com/yourusername/webrtc-livestream-platform.git
-cd webrtc-livestream-platform
-```
-
-### 3. 安裝依賴
+## 安裝
 
 ```bash
 npm install
 ```
 
-### 4. 啟動服務器
+## 本機啟動
 
-#### 方法1: 使用啟動腳本
-```bash
-# Windows
-start.bat
-
-# Linux/macOS
-chmod +x start.sh
-./start.sh
-```
-
-#### 方法2: 手動啟動
 ```bash
 npm start
 ```
 
-## 🌐 訪問直播平台
+預設網址：
 
-啟動成功後，你會看到以下訊息：
+- 首頁：`http://localhost:3000`
+- 主播端：`http://localhost:3000/livestream_platform.html`
+- 觀眾端：`http://localhost:3000/viewer.html`
+- 瀏覽直播：`http://localhost:3000/browse.html`
 
-```
-🚀 直播服務器已啟動在端口 3000
-📺 主播端: http://localhost:3000/livestream_platform.html
-👥 觀眾端: http://localhost:3000/viewer.html
-🔧 服務器狀態: 運行中
-```
+Windows 可直接執行 `start.bat`。
 
-### 📺 主播端
-- 網址：`http://localhost:3000/livestream_platform.html`
-- 功能：開始直播、控制音視頻、管理直播設定
+## 環境設定
 
-### 👥 觀眾端
-- 網址：`http://localhost:3000/viewer.html`
-- 功能：觀看直播、發送聊天訊息
+複製 `.env.example` 為 `.env`：
 
-## 🔧 配置選項
-
-### 修改端口
-編輯 `server.js` 文件：
-```javascript
-const PORT = process.env.PORT || 3000; // 修改這裡的數字
-```
-
-### 修改 STUN 服務器
-編輯 `script.js` 和 `viewer.js` 文件：
-```javascript
-const configuration = {
-    iceServers: [
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' }
-        // 可以添加更多 STUN 服務器
-    ]
-};
-```
-
-## 🌍 公網部署
-
-### 方法1: 雲端服務器
-
-#### 使用 VPS
-1. 租用雲端服務器（如 AWS、Google Cloud、阿里雲等）
-2. 安裝 Node.js
-3. 上傳專案文件
-4. 啟動服務器
-5. 配置防火牆開放端口
-
-#### 使用 Heroku
-1. 創建 Heroku 帳號
-2. 安裝 Heroku CLI
-3. 部署應用：
-```bash
-heroku create your-app-name
-git push heroku main
-```
-
-### 方法2: 內網穿透
-
-#### 使用 ngrok
-```bash
-# 安裝 ngrok
-npm install -g ngrok
-
-# 啟動內網穿透
-ngrok http 3000
-```
-
-#### 使用 frp
-1. 下載 frp
-2. 配置 frps.ini 和 frpc.ini
-3. 啟動服務
-
-### 方法3: 反向代理
-
-#### 使用 Nginx
-```nginx
-server {
-    listen 80;
-    server_name your-domain.com;
-    
-    location / {
-        proxy_pass http://localhost:3000;
-        proxy_http_version 1.1;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection 'upgrade';
-        proxy_set_header Host $host;
-        proxy_cache_bypass $http_upgrade;
-    }
-}
-```
-
-## 🔒 安全配置
-
-### 1. 環境變數
-創建 `.env` 文件：
 ```env
-NODE_ENV=production
-PORT=3000
-SECRET_KEY=your-secret-key
+NODE_ENV=development
+HTTP_PORT=3000
+HTTPS_PORT=3000
 ```
 
-### 2. HTTPS 配置
-```javascript
-const https = require('https');
-const fs = require('fs');
+不需要帳號或 session 密鑰。不要提交 `.env`、資料庫、憑證或 Cloudflare 設定。
 
-const options = {
-    key: fs.readFileSync('path/to/key.pem'),
-    cert: fs.readFileSync('path/to/cert.pem')
-};
+## 測試
 
-https.createServer(options, app).listen(443);
-```
-
-### 3. 防火牆配置
 ```bash
-# Ubuntu/Debian
-sudo ufw allow 3000
-sudo ufw enable
-
-# CentOS/RHEL
-sudo firewall-cmd --permanent --add-port=3000/tcp
-sudo firewall-cmd --reload
+npm test
 ```
 
-## 📊 監控和日誌
+測試涵蓋：
 
-### 1. 日誌配置
-```javascript
-const winston = require('winston');
+- WebRTC 訊號 session 的候選佇列
+- 主播加入與觀眾加入
+- 開播通知與主播列表
+- Offer、Answer 與雙向 ICE 訊號轉送
 
-const logger = winston.createLogger({
-    level: 'info',
-    format: winston.format.json(),
-    transports: [
-        new winston.transports.File({ filename: 'error.log', level: 'error' }),
-        new winston.transports.File({ filename: 'combined.log' })
-    ]
-});
-```
+## 正式部署
 
-### 2. 性能監控
-```javascript
-const cluster = require('cluster');
-const numCPUs = require('os').cpus().length;
+1. 設定 `NODE_ENV=production`。
+2. 使用 `HTTP_PORT` 指定內部 HTTP 端口。
+3. 透過 Nginx、IIS 或 Cloudflare Tunnel 結束外部 HTTPS/WSS。
+4. 開放對應的 HTTP/HTTPS 端口及 WebRTC 所需網路。
+5. 執行 `npm test` 後使用 `npm start` 啟動。
 
-if (cluster.isMaster) {
-    for (let i = 0; i < numCPUs; i++) {
-        cluster.fork();
-    }
-} else {
-    // 工作進程
-}
-```
+若使用 HTTPS 憑證，將私鑰與憑證放在專案的 `certs/` 或 `ssl/` 目錄；這些目錄已被 `.gitignore` 排除。
 
-## 🚨 故障排除
+## 專案結構
 
-### 常見問題
+- `server.js`：HTTP、WebSocket、直播房間與 API
+- `participant.js`：名稱與主持人／觀眾身份
+- `database.js`：SQLite 資料存取
+- `livestream_platform.html`、`script.js`：主播端
+- `viewer.html`、`viewer.js`：觀眾端
+- `browse.html`、`browse.js`：直播列表
+- `chat-system.js`：聊天室
+- `connection-core.js`：WebRTC 訊號 session
+- `test/`：自動化測試
 
-#### 1. 端口被占用
-```bash
-# 查看端口使用情況
-netstat -tulpn | grep :3000
+## 疑難排解
 
-# 殺死佔用端口的進程
-kill -9 <PID>
-```
-
-#### 2. 依賴安裝失敗
-```bash
-# 清除 npm 緩存
-npm cache clean --force
-
-# 重新安裝
-rm -rf node_modules package-lock.json
-npm install
-```
-
-#### 3. WebRTC 連接失敗
-- 檢查 STUN 服務器是否可用
-- 確認防火牆配置
-- 檢查網路連接
-
-#### 4. 瀏覽器相容性問題
-- 確保使用支援 WebRTC 的瀏覽器
-- 檢查瀏覽器版本
-- 確認已啟用 WebRTC 功能
-
-## 📞 技術支援
-
-如果遇到問題，請：
-
-1. 檢查瀏覽器控制台錯誤訊息
-2. 查看服務器終端輸出
-3. 確認網路連接和防火牆設定
-4. 提交 Issue 到專案倉庫
-
-## 🔄 更新和維護
-
-### 定期更新
-```bash
-# 更新依賴
-npm update
-
-# 檢查安全漏洞
-npm audit
-npm audit fix
-```
-
-### 備份配置
-定期備份以下文件：
-- `server.js`
-- `package.json`
-- 自定義配置文件
-- 日誌文件
+- 端口被占用：修改 `HTTP_PORT`，或停止占用該端口的程序。
+- 無法取得攝影機／麥克風：確認瀏覽器權限及使用 localhost 或 HTTPS。
+- 觀眾無法看到畫面：執行 `npm test`，並檢查瀏覽器 Console 是否有 WebSocket、ICE 或 TURN 錯誤。

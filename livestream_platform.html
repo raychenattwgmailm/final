@@ -4,11 +4,11 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>VibeLo 直播平台 - 專業直播解決方案</title>
+    <title>Live platform 直播平台 - 專業直播解決方案</title>
     
     <!-- Favicon -->
-    <link rel="icon" type="image/png" href="images/vibelo-logo.png">
-    <link rel="shortcut icon" type="image/png" href="images/vibelo-logo.png">
+    <link rel="icon" type="image/svg+xml" href="images/live-platform-logo.svg">
+    <link rel="shortcut icon" type="image/svg+xml" href="images/live-platform-logo.svg">
     
     <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css">
     <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@300;400;500;600;700&display=swap"
@@ -85,52 +85,13 @@
 </head>
 
 <body>
-    <svg class="lightning-filter-defs" aria-hidden="true" focusable="false"
-        style="position: absolute; width: 0; height: 0;">
-        <defs>
-            <filter id="turbulent-displace" color-interpolation-filters="sRGB" x="-20%" y="-20%" width="140%" height="140%">
-                <feTurbulence type="turbulence" baseFrequency="0.02" numOctaves="10" result="noise1" seed="1" />
-                <feOffset in="noise1" dx="0" dy="0" result="offsetNoise1">
-                    <animate attributeName="dy" values="700;0" dur="6s" repeatCount="indefinite" calcMode="linear" />
-                </feOffset>
-
-                <feTurbulence type="turbulence" baseFrequency="0.02" numOctaves="10" result="noise2" seed="1" />
-                <feOffset in="noise2" dx="0" dy="0" result="offsetNoise2">
-                    <animate attributeName="dy" values="0;-700" dur="6s" repeatCount="indefinite" calcMode="linear" />
-                </feOffset>
-
-                <feTurbulence type="turbulence" baseFrequency="0.02" numOctaves="10" result="noise3" seed="2" />
-                <feOffset in="noise3" dx="0" dy="0" result="offsetNoise3">
-                    <animate attributeName="dx" values="490;0" dur="6s" repeatCount="indefinite" calcMode="linear" />
-                </feOffset>
-
-                <feTurbulence type="turbulence" baseFrequency="0.02" numOctaves="10" result="noise4" seed="2" />
-                <feOffset in="noise4" dx="0" dy="0" result="offsetNoise4">
-                    <animate attributeName="dx" values="0;-490" dur="6s" repeatCount="indefinite" calcMode="linear" />
-                </feOffset>
-
-                <feComposite in="offsetNoise1" in2="offsetNoise2" result="part1" />
-                <feComposite in="offsetNoise3" in2="offsetNoise4" result="part2" />
-                <feBlend in="part1" in2="part2" mode="color-dodge" result="combinedNoise" />
-
-                <feDisplacementMap in="SourceGraphic" in2="combinedNoise" scale="30" xChannelSelector="R" yChannelSelector="B" />
-            </filter>
-        </defs>
-    </svg>
     <!-- 頂部導航欄 -->
     <nav class="navbar">
         <div class="nav-container">
             <a href="index.html" class="logo">
-                <img src="images/vibelo-logo.png" alt="VibeLo" style="height: 45px; width: auto; margin-bottom: 0px;">
-                <h2 class="logo-text" style="display: none;">VibeLo</h2>
+                <img src="images/live-platform-logo.svg" alt="Live platform" style="height: 45px; width: auto; margin-bottom: 0px;">
+                <h2 class="logo-text" style="display: none;">Live platform</h2>
             </a>
-
-            <div class="nav-links">
-                <a href="index.html" class="nav-link">首頁</a>
-                <a href="browse.html" class="nav-link">瀏覽直播</a>
-                <a href="livestream_platform.html" class="nav-link active">開始直播</a>
-                <a href="contact.html" class="nav-link">聯絡我們</a>
-            </div>
 
             <div class="user-menu">
                 <div class="status-indicator">
@@ -146,134 +107,6 @@
 
     <!-- 主要內容區 -->
     <main class="main-content">
-        <!-- 特效面板 -->
-        <div class="effects-panel">
-            <div class="effects-header">
-                <i class="fas fa-magic"></i>
-                <h3>視覺特效</h3>
-            </div>
-
-            <div class="effect-category">
-                <h4><i class="fas fa-palette"></i> 濾鏡效果</h4>
-                <div class="effect-grid">
-                    <button class="effect-btn" data-effect="blur">
-                        <i class="fas fa-tint"></i><br>模糊
-                    </button>
-                    <button class="effect-btn" data-effect="rainbow">
-                        <i class="fas fa-rainbow"></i><br>彩虹
-                    </button>
-                    <button class="effect-btn" data-effect="bw">
-                        <i class="fas fa-eye"></i><br>黑白
-                    </button>
-                    <button class="effect-btn" data-effect="sepia">
-                        <i class="fas fa-sun"></i><br>懷舊
-                    </button>
-                    <button class="effect-btn" data-effect="warm">
-                        <i class="fas fa-palette"></i><br>暖色調
-                    </button>
-                    <button class="effect-btn" data-effect="invert">
-                        <i class="fas fa-adjust"></i><br>反相
-                    </button>
-                </div>
-            </div>
-
-            <div class="effect-category">
-                <h4><i class="fas fa-sparkles"></i> 美顏特效</h4>
-                <div class="effect-grid">
-                    <button class="effect-btn" data-effect="glasses">
-                        <i class="fas fa-glasses"></i><br>戴眼鏡
-                    </button>
-                    <button class="effect-btn" data-effect="dog">
-                        <i class="fas fa-dog"></i><br>狗狗
-                    </button>
-                    <button class="effect-btn" data-effect="pingo">
-                        <i class="fas fa-drum"></i><br>皮鼓
-                    </button>
-                    <button class="effect-btn" data-effect="sech">
-                        <i class="fas fa-theater-masks"></i><br>世間
-                    </button>
-                    <button class="effect-btn" data-effect="laixiong">
-                        <i class="fas fa-user-ninja"></i><br>賴兄
-                    </button>
-                    <button class="effect-btn" data-effect="maoZed">
-                        <i class="fas fa-user-tie"></i><br>毛主席
-                    </button>
-                    <button class="effect-btn" data-effect="laogao">
-                        <i class="fas fa-user-astronaut"></i><br>老高
-                    </button>
-                    <button class="effect-btn" data-effect="guodong">
-                        <i class="fas fa-user-graduate"></i><br>國棟
-                    </button>
-                    <button class="effect-btn" data-effect="huoguo">
-                        <i class="fas fa-hot-tub"></i><br>火鍋
-                    </button>
-                    <button class="effect-btn" data-effect="hsinchu">
-                        <i class="fas fa-city"></i><br>新竹
-                    </button>
-                    <button class="effect-btn" data-effect="car">
-                        <i class="fas fa-car"></i><br>車
-                    </button>
-                    <button class="effect-btn" data-effect="car2">
-                        <i class="fas fa-car-side"></i><br>上車
-                    </button>
-                    <button class="effect-btn" data-effect="look">
-                        <i class="fas fa-mask"></i><br>回答我
-                    </button>
-                    <button class="effect-btn" data-effect="lumumu">
-                        <i class="fas fa-user-ninja"></i><br>秀燕
-                    </button>
-                    <button class="effect-btn" data-effect="chiikawa">
-                        <i class="fas fa-cat"></i><br>吉伊卡哇
-                    </button>
-                    <button class="effect-btn" data-effect="cat">
-                        <i class="fas fa-paw"></i><br>哈基米
-                    </button>
-                    <button class="effect-btn" data-effect="polar">
-                        <i class="fas fa-icicles"></i><br>北極熊
-                    </button>
-                    <button class="effect-btn" data-effect="bright">
-                        <i class="fas fa-sun"></i><br>消皺
-                    </button>
-                </div>
-            </div>
-
-            <div class="effect-category">
-                <h4><i class="fas fa-sparkles"></i> 動畫特效</h4>
-                <div class="effect-grid">
-                    <button class="effect-btn" data-effect="particles">
-                        <i class="fas fa-star"></i><br>粒子
-                    </button>
-                    <button class="effect-btn" data-effect="hearts">
-                        <i class="fas fa-heart"></i><br>愛心
-                    </button>
-                    <button class="effect-btn" data-effect="confetti">
-                        <i class="fas fa-star-and-crescent"></i><br>彩帶
-                    </button>
-                    <button class="effect-btn" data-effect="snow">
-                        <i class="fas fa-snowflake"></i><br>雪花
-                    </button>
-                </div>
-            </div>
-
-            <div class="effect-category">
-                <h4><i class="fas fa-border-all"></i> 邊框樣式</h4>
-                <div class="effect-grid">
-                    <button class="effect-btn" data-effect="neon">
-                        <i class="fas fa-highlighter"></i><br>霓虹
-                    </button>
-                    <button class="effect-btn" data-effect="glow">
-                        <i class="fas fa-bolt"></i><br>閃電
-                    </button>
-                    <button class="effect-btn" data-effect="rainbowBorder">
-                        <i class="fas fa-border-style"></i><br>彩虹
-                    </button>
-                    <button class="effect-btn" data-effect="clear">
-                        <i class="fas fa-times"></i><br>清除
-                    </button>
-                </div>
-            </div>
-        </div>
-
         <!-- 直播畫面區域 -->
         <div class="stream-area">
             <div class="stream-header">
@@ -288,6 +121,9 @@
                 <video id="localVideo" autoplay muted playsinline></video>
                 <div class="cohost-video" id="cohostVideoPanel" style="display: none;">
                     <video id="cohostVideo" autoplay playsinline></video>
+                    <div class="cohost-camera-pip-wrapper" id="cohostPipWrapper" style="display: none;">
+                        <video id="cohostPipVideo" autoplay muted playsinline></video>
+                    </div>
                     <button type="button" class="cohost-end-btn" onclick="endCohost()" title="結束雙主播連線">
                         <i class="fas fa-phone-slash"></i> 掛斷
                     </button>
@@ -307,6 +143,11 @@
                         畫質: <span id="currentQuality">720p</span>
                     </span>
                 </div>
+                <button type="button" class="video-fullscreen-btn" id="previewFullscreenBtn"
+                        aria-label="放大預覽畫面" aria-pressed="false" title="放大預覽畫面"
+                        onclick="toggleFullscreen()">
+                    <i class="fas fa-expand" aria-hidden="true"></i>
+                </button>
             </div>
 
             <div class="quality-controls">
@@ -334,22 +175,22 @@
         <div class="control-panel">
             <h3><i class="fas fa-sliders-h"></i> 直播控制</h3>
 
-            <button class="btn-primary" id="streamBtn">
-                <i class="fas fa-play-circle"></i> 開始直播
-            </button>
-
             <div class="control-buttons">
-                <button class="btn-control" id="videoBtn">
-                    <i class="fas fa-video"></i>
+                <button type="button" class="btn-control" id="videoBtn"
+                    aria-label="開啟攝影機" aria-pressed="false" title="開啟攝影機" data-state="off">
+                    <i class="fas fa-video" aria-hidden="true"></i>
                 </button>
-                <button class="btn-control" id="audioBtn">
-                    <i class="fas fa-microphone"></i>
+                <button type="button" class="btn-control" id="audioBtn"
+                    aria-label="開啟麥克風" aria-pressed="false" title="開啟麥克風" data-state="off">
+                    <i class="fas fa-microphone" aria-hidden="true"></i>
                 </button>
-                <button class="btn-control" id="screenBtn">
-                    <i class="fas fa-desktop"></i>
+                <button type="button" class="btn-control" id="screenBtn"
+                    aria-label="開始螢幕分享" aria-pressed="false" title="開始螢幕分享" data-state="off">
+                    <i class="fas fa-desktop" aria-hidden="true"></i>
                 </button>
-                <button class="btn-control" id="tabAudioBtn" title="背景音樂分享 - 點擊分享分頁音訊給觀眾">
-                    <i class="fas fa-volume-off"></i>
+                <button type="button" class="btn-control" id="tabAudioBtn"
+                    aria-label="開始背景音樂分享" aria-pressed="false" title="開始背景音樂分享" data-state="off">
+                    <i class="fas fa-volume-off" aria-hidden="true"></i>
                 </button>
             </div>
 
@@ -424,7 +265,7 @@
                             <span class="timestamp">剛剛</span>
                         </div>
                         <div class="message-content">
-                            歡迎來到 VibeLo 直播間！開始你的直播之旅吧 🚀
+                            歡迎來到 Live platform 直播間！開始你的直播之旅吧 🚀
                         </div>
                     </div>
                 </div>
@@ -432,7 +273,7 @@
 
             <div class="chat-input">
                 <input type="text" id="messageInput" placeholder="說點什麼...">
-                <button class="btn-send">
+                <button type="button" class="btn-send">
                     <i class="fas fa-paper-plane"></i>
                 </button>
             </div>
@@ -454,49 +295,31 @@
         </div>
     </div>
 
-    <!-- 登入權限檢測彈窗 -->
+    <!-- 參與者身份提示 -->
     <div id="loginPermissionModal" class="login-permission-modal">
         <div class="modal-content">
             <div class="modal-icon">
-                <i class="fas fa-user-lock"></i>
+                <i class="fas fa-user"></i>
             </div>
-            <h2 class="modal-title">需要登入權限</h2>
+            <h2 class="modal-title">請先選擇主持人身份</h2>
             <p class="modal-message">
-                開始直播需要登入帳號，這樣可以確保平台安全並提供更好的用戶體驗。
-                <br><br>
-                請先登入您的帳號，或者創建一個新帳號來開始直播。
+                輸入名稱並選擇主持人後即可開始直播，不需要註冊帳號。
             </p>
             <div class="modal-buttons">
-                <a href="/login.html" class="modal-btn primary">
-                    <i class="fas fa-sign-in-alt"></i>
-                    立即登入
-                </a>
-                <a href="/register.html" class="modal-btn secondary">
-                    <i class="fas fa-user-plus"></i>
-                    免費註冊
+                <a href="preview.html" class="modal-btn primary">
+                    <i class="fas fa-user"></i>
+                    選擇身份
                 </a>
             </div>
         </div>
     </div>
 
     <!-- JavaScript 文件 - 按依賴順序加載 -->
-    <script>
-        window.FACE_API_MODEL_BASE = 'webrtc-filters-tutorial-master/public/weights';
-        window.FACE_API_MODEL_PATH_FORMAT = 'manifest';
-        window.FACE_API_MODEL_SOURCES = [
-            { base: 'webrtc-filters-tutorial-master/public/weights', type: 'manifest', label: 'local tutorial weights' }
-        ];
-    </script>
-    <script src="webrtc-filters-tutorial-master/public/lib/face-api.min.js"></script>
-    <script src="glasses-tracker.js"></script>
+    <script src="participant.js"></script>
     <script src="livestream-platform.js"></script>
+    <script src="connection-core.js"></script>
     <script src="script.js"></script>
-    <script src="video-effects.js"></script>
-    <script src="network-monitor.js"></script>
-    <script src="webrtc-sync-fix.js"></script>
     <script src="chat-system.js"></script>
-    <script src="webrtc-diagnostics.js"></script>
-    <script src="connection-test.js"></script>
 
     <!-- 调试脚本 -->
     <script>
@@ -544,19 +367,17 @@
 
         // 检查脚本加载状态
         window.addEventListener('load', function () {
-            console.log('=== VibeLo 直播平台初始化 ===');
+            console.log('=== Live platform 直播平台初始化 ===');
 
             // 简单直接的函数检查
             function checkAndSetup() {
                 console.log('检查函数状态:');
-                console.log('- toggleStream:', typeof toggleStream);
                 console.log('- toggleVideo:', typeof toggleVideo);
                 console.log('- toggleAudio:', typeof toggleAudio);
                 console.log('- shareScreen:', typeof shareScreen);
                 console.log('- toggleTabAudio:', typeof toggleTabAudio);
 
-                const allFunctionsLoaded = typeof toggleStream === 'function' &&
-                    typeof toggleVideo === 'function' &&
+                const allFunctionsLoaded = typeof toggleVideo === 'function' &&
                     typeof toggleAudio === 'function' &&
                     typeof shareScreen === 'function' &&
                     typeof toggleTabAudio === 'function';
@@ -574,40 +395,6 @@
             setTimeout(checkAndSetup, 500);
 
             function setupEventListeners() {
-                // 设置直播按钮点击事件
-                const streamBtn = document.getElementById('streamBtn');
-                if (streamBtn) {
-                    console.log('设置直播按钮点击事件');
-
-                    streamBtn.addEventListener('click', function (e) {
-                        e.preventDefault();
-                        console.log('🎬 直播按钮被点击');
-
-                        try {
-                            // 檢查是否已登入，如果沒有登入則跳轉到登入頁面
-                            if (!window.currentUser) {
-                                console.log('⚠️ 用戶未登入，跳轉到登入頁面');
-                                window.location.href = '/login.html';
-                                return;
-                            }
-
-                            if (typeof secureToggleStream === 'function') {
-                                console.log('✅ 调用 secureToggleStream 函数');
-                                secureToggleStream();
-                            } else if (typeof toggleStream === 'function') {
-                                console.log('✅ 调用 toggleStream 函数 (备用)');
-                                toggleStream();
-                            } else {
-                                console.error('❌ 找不到直播切換函數');
-                                alert('直播功能暂时无法使用，请刷新页面重试');
-                            }
-                        } catch (error) {
-                            console.error('直播按钮点击错误:', error);
-                            alert('直播功能出现错误，请刷新页面重试');
-                        }
-                    });
-                }
-
                 // 设置其他控制按钮的事件
                 const videoBtn = document.getElementById('videoBtn');
                 if (videoBtn) {
@@ -657,25 +444,6 @@
 
                 // 用戶頭像的點擊事件已在 livestream-platform.js 中設置
 
-                // 设置特效按钮事件 - 使用新的視頻特效處理器
-                const effectBtns = document.querySelectorAll('.effect-btn');
-                effectBtns.forEach(btn => {
-                    btn.addEventListener('click', function () {
-                        const effect = this.getAttribute('data-effect');
-                        console.log('🎨 特效按鈕被點擊:', effect);
-
-                        if (typeof applyEffect === 'function') {
-                            applyEffect(effect, this);
-                        } else if (effect === 'invert' && typeof toggleBackgroundBlur === 'function') {
-                            toggleBackgroundBlur(this);
-                        } else {
-                            console.log('applyEffect 函數未載入');
-                        }
-                    });
-                });
-
-                console.log('✅ 所有特效按鈕事件監聽器已設定');
-                
                 // 執行網路環境檢測
                 setTimeout(() => {
                     checkNetworkEnvironment();
@@ -793,7 +561,7 @@
             }
             
             console.log('創建新選單');
-            const currentUser = JSON.parse(localStorage.getItem('currentUser')) || window.currentUser;
+            const currentUser = window.participantStore?.get() || window.currentUser;
             const currentUserName = currentUser ? currentUser.displayName : '訪客';
             console.log('當前用戶:', currentUserName);
 
@@ -818,12 +586,12 @@
                 ${currentUser ? `
                 <a href="#" onclick="logout(); event.preventDefault();" class="menu-link logout">
                     <i class="fas fa-sign-out-alt"></i>
-                    登出
+                    退出
                 </a>
                 ` : `
-                <a href="login.html" class="menu-link">
-                    <i class="fas fa-sign-in-alt"></i>
-                    登入
+                <a href="preview.html" class="menu-link">
+                    <i class="fas fa-user"></i>
+                    選擇身份
                 </a>
                 `}
             `;
@@ -854,20 +622,8 @@
         }
 
         // 登出功能
-        async function logout() {
-            try {
-                await fetch('/api/logout', {
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                    }
-                });
-            } catch (error) {
-                console.error('登出請求失敗:', error);
-            }
-            
-            localStorage.removeItem('currentUser');
-            window.location.href = 'preview.html';
+        function logout() {
+            window.participantStore.clear();
         }
     </script>
     <!-- 禮物特效容器 -->

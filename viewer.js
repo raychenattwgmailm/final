@@ -1,17 +1,27 @@
-// VibeLo 观众端 JavaScript 功能
+// Live platform 观众端 JavaScript 功能
 // 全局變數
 let currentUser = null;
 let socket = null;
 let peerConnection = null;
+let peerSession = null;
+let remoteVideoTrackRoles = {};
+let receivedVideoTrackRolesById = new Map();
 let isConnected = false;
-let viewerId = 'viewer_' + Math.random().toString(36).substr(2, 9);
+let viewerId = sessionStorage.getItem('liveViewerId') ||
+    'viewer_' + Math.random().toString(36).substr(2, 9);
+sessionStorage.setItem('liveViewerId', viewerId);
 let reconnectAttempts = 0;
 let maxReconnectAttempts = 3;
+let webSocketReconnectAttempts = 0;
+let reconnectTimer = null;
+let reconnectNoticeShown = false;
+let pageUnloading = false;
 
 // 獲取URL參數中的主播ID
 function getStreamerIdFromUrl() {
     const urlParams = new URLSearchParams(window.location.search);
-    return urlParams.get('broadcaster') || urlParams.get('streamer') || 'default';
+    const broadcasterId = urlParams.get('broadcaster') || urlParams.get('streamer');
+    return broadcasterId ? String(broadcasterId) : 'default';
 }
 
 // 全局變數存儲主播ID
@@ -20,11 +30,13 @@ let availableBroadcasters = []; // 可用主播列表
 let currentBroadcasterInfo = null; // 當前主播信息
 
 // 將主播ID存儲到全局window對象，供其他模組使用
+window.viewerId = viewerId;
 window.targetStreamerId = targetStreamerId;
+window.connectWebSocket = connectWebSocket;
 
 // 初始化
 document.addEventListener('DOMContentLoaded', async function() {
-    console.log('=== VibeLo 观众端初始化 ===');
+    console.log('=== Live platform 观众端初始化 ===');
     console.log('✅ 觀眾目標主播ID:', targetStreamerId);
     
     // 檢查 HTTPS 安全上下文
@@ -42,20 +54,13 @@ document.addEventListener('DOMContentLoaded', async function() {
     await loadCurrentUser();
     console.log('🔍 [DEBUG] 載入用戶後的 currentUser:', currentUser);
     
-    // 延遲初始化聊天系統，確保用戶信息已設置
-    setTimeout(() => {
-        initializeChatSystem();
-    }, 100);
-    
+    await loadAvailableBroadcasters();
     connectWebSocket();
     setupEventListeners();
     setupMobileMenu();
     
     // 初始化状态显示
     updateConnectionStatus();
-    
-    // 載入可用主播列表
-    loadAvailableBroadcasters();
     
     // 設置主播切換按鈕事件監聽器
     const switchBroadcasterBtn = document.getElementById('switchBroadcasterBtn');
@@ -81,39 +86,15 @@ document.addEventListener('DOMContentLoaded', async function() {
 
 // 載入當前用戶
 async function loadCurrentUser() {
-    console.log('觀看者頁面：檢查登入狀態');
-    
-    try {
-        console.log('🔍 [DEBUG] 發送 API 請求到 /api/user');
-        const response = await fetch('/api/user');
-        console.log('🔍 [DEBUG] API 響應狀態:', response.status);
-        
-        if (response.ok) {
-            const data = await response.json();
-            console.log('🔍 [DEBUG] API 響應數據:', data);
-            
-            if (data.success && data.user) {
-                currentUser = data.user;
-                updateUserDisplay(currentUser);
-                console.log('✅ 檢測到已登入用戶:', currentUser.displayName);
-                
-                // 同步到 localStorage 以便其他功能使用
-                localStorage.setItem('currentUser', JSON.stringify(currentUser));
-                return;
-            } else {
-                console.log('❌ API 響應失敗或無用戶資料:', data);
-            }
-        } else {
-            console.log('❌ API 請求失敗，狀態碼:', response.status);
-        }
-    } catch (error) {
-        console.log('⚠️ 檢查登入狀態失敗，使用訪客模式:', error.message);
+    const participant = window.participantStore && window.participantStore.require('viewer');
+    if (!participant) {
+        return;
     }
-    
-    // 如果未登入或檢查失敗，使用訪客模式
-    console.log('觀看者頁面：使用訪客模式');
-    localStorage.removeItem('currentUser');
-    showGuestMode();
+
+    currentUser = participant;
+    window.currentUser = participant;
+    updateUserDisplay(participant);
+    console.log('✅ 觀眾資訊已載入:', participant.displayName);
 }
 
 // 更新用戶顯示
@@ -156,9 +137,24 @@ async function loadAvailableBroadcasters() {
         if (data.success) {
             availableBroadcasters = data.streams || [];
             console.log('✅ 載入主播列表成功:', availableBroadcasters.length, '個主播');
+
+            if (targetStreamerId === 'default' && availableBroadcasters.length > 0) {
+                const firstLiveBroadcaster = availableBroadcasters.find(
+                    broadcaster => broadcaster.isStreaming
+                ) || availableBroadcasters[0];
+                targetStreamerId = String(firstLiveBroadcaster.broadcasterId);
+                window.targetStreamerId = targetStreamerId;
+                const url = new URL(window.location.href);
+                url.searchParams.set('broadcaster', targetStreamerId);
+                window.history.replaceState({}, '', url);
+                console.log('✅ 未指定主播，預設觀看:', targetStreamerId);
+                return;
+            }
             
             // 如果目標主播不存在，顯示主播選擇界面
-            const targetExists = availableBroadcasters.some(b => b.broadcasterId === targetStreamerId);
+            const targetExists = availableBroadcasters.some(
+                broadcaster => String(broadcaster.broadcasterId) === targetStreamerId
+            );
             if (!targetExists && availableBroadcasters.length > 0) {
                 showBroadcasterSelector();
             }
@@ -404,14 +400,11 @@ function switchToBroadcaster(broadcasterId) {
     window.webrtcRequestSent = false;
     window.receivedOffer = false;
     
-    // 清理現有的WebRTC連接
-    if (peerConnection) {
-        peerConnection.close();
-        peerConnection = null;
-    }
+    closeViewerPeerConnection();
     
     // 更新目標主播ID
-    targetStreamerId = broadcasterId;
+    targetStreamerId = String(broadcasterId);
+    window.targetStreamerId = targetStreamerId;
     
     // 重新連接WebSocket
     if (socket) {
@@ -429,45 +422,29 @@ function goToBrowsePage() {
     window.location.href = 'browse.html';
 }
 
-// 手動檢查登入狀態（只在用戶主動請求時執行）
-async function checkLoginStatusManually() {
-    console.log('用戶主動檢查登入狀態');
-    
-    try {
-        const response = await fetch('/api/user');
-        if (response.ok) {
-            const data = await response.json();
-            if (data.success && data.user) {
-                currentUser = data.user;
-                updateUserDisplay(currentUser);
-                console.log('檢測到已登入用戶:', currentUser.displayName);
-                
-                // 移除訪客選單
-                const menu = document.querySelector('.user-dropdown');
-                if (menu) menu.remove();
-                
-                // 顯示成功消息
-                displaySystemMessage(`歡迎回來，${currentUser.displayName}！`);
-                
-                // 更新聊天系統的用戶信息
-                if (window.chatSystem) {
-                    window.chatSystem.updateUsername(currentUser.displayName);
-                }
-            } else {
-                displaySystemMessage('未檢測到登入狀態，繼續以訪客模式觀看');
-            }
-        } else {
-            displaySystemMessage('未登入，繼續以訪客模式觀看');
-        }
-    } catch (error) {
-        console.error('檢查登入狀態失敗:', error);
-        displaySystemMessage('無法檢查登入狀態，繼續以訪客模式觀看');
+function checkLoginStatusManually() {
+    const participant = window.participantStore && window.participantStore.get();
+    if (!participant || participant.role !== 'viewer') {
+        window.participantStore.clear();
+        return;
     }
+    currentUser = participant;
+    window.currentUser = participant;
+    updateUserDisplay(participant);
 }
 
 // 初始化聊天系統
 function initializeChatSystem() {
     console.log('[VIEWER] 初始化聊天系統');
+    if (window.chatSystem) {
+        if (socket && socket.readyState === WebSocket.OPEN) {
+            window.chatSystem.setSocket(socket);
+        }
+        return;
+    }
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+        return;
+    }
     
     // 獲取用戶名稱
     let username = '訪客';
@@ -499,6 +476,16 @@ function initializeChatSystem() {
 
 // 連接 WebSocket
 function connectWebSocket() {
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+
+    if (pageUnloading) return;
+    if (socket && (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.OPEN)) {
+        return;
+    }
+
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const wsUrl = `${protocol}//${window.location.host}`;
     
@@ -506,38 +493,41 @@ function connectWebSocket() {
     console.log('🎯 目標主播ID:', targetStreamerId);
     console.log('👤 觀眾ID:', viewerId);
     
-    // 清理之前的連接
-    if (socket && socket.readyState === WebSocket.OPEN) {
-        socket.close();
-    }
-    
     try {
-    socket = new WebSocket(wsUrl);
+        const ws = new WebSocket(wsUrl);
+        socket = ws;
+        window.socket = ws;
+        let reconnectAfterClose = false;
         
-        // 連接超時檢測
         const connectionTimeout = setTimeout(() => {
-            if (socket.readyState === WebSocket.CONNECTING) {
-                console.error('❌ WebSocket 連接超時');
-                socket.close();
-                displaySystemMessage('❌ 連接超時，正在重試...');
-                setTimeout(connectWebSocket, 3000);
+            if (socket === ws && ws.readyState === WebSocket.CONNECTING) {
+                console.error('觀看端信令連線逾時');
+                reconnectAfterClose = true;
+                ws.close(4001, 'connection_timeout');
             }
         }, 10000);
     
-    socket.onopen = function() {
-            clearTimeout(connectionTimeout);
-            console.log('✅ WebSocket 連接成功');
-        isConnected = true;
-        updateConnectionStatus();
-            
-            // 將 WebSocket 設置到聊天系統
-            if (window.chatSystem) {
-                window.chatSystem.setSocket(socket);
+        ws.onopen = function() {
+            if (socket !== ws) {
+                ws.close();
+                return;
             }
-            
-            // 立即建立 WebRTC 連接
-            initializePeerConnection();
-            
+
+            clearTimeout(connectionTimeout);
+            reconnectNoticeShown = false;
+            webSocketReconnectAttempts = 0;
+            window.webrtcRequestSent = false;
+            window.receivedOffer = false;
+            window.receivedIceCandidate = false;
+            if (window.requestTimeout) {
+                clearTimeout(window.requestTimeout);
+                window.requestTimeout = null;
+            }
+            console.log('觀看端信令連線成功');
+            isConnected = true;
+            window.isConnected = true;
+            updateConnectionStatus();
+
             // 準備用戶信息
             const userInfo = currentUser && !currentUser.isGuest ? {
                 displayName: currentUser.displayName,
@@ -550,70 +540,128 @@ function connectWebSocket() {
                 isGuest: true
             };
             
-            console.log('📤 發送觀眾加入消息:', {
+            ws.send(JSON.stringify({
+                type: 'viewer_join',
                 viewerId: viewerId,
                 streamerId: targetStreamerId,
                 userInfo: userInfo
-            });
-        
-        // 作為觀眾加入
-        socket.send(JSON.stringify({
-            type: 'viewer_join',
-            viewerId: viewerId,
-            streamerId: targetStreamerId,
-                userInfo: userInfo
-        }));
-        
+            }));
+
+            ws.send(JSON.stringify({
+                type: 'wallet_get',
+                viewerId
+            }));
+
+            initializePeerConnection();
+            if (window.chatSystem) {
+                window.chatSystem.setSocket(ws);
+            } else {
+                initializeChatSystem();
+            }
             displaySystemMessage('✅ 已連接到服務器，正在加入直播間...');
-    };
+        };
     
-    socket.onmessage = function(event) {
-        const data = JSON.parse(event.data);
-        
-        // 強制調試所有消息
-        console.log('🔍 [DEBUG] 觀眾端收到消息:', data.type, data);
-        
-        handleWebSocketMessage(data);
-    };
+        ws.onmessage = function(event) {
+            if (socket !== ws) {
+                return;
+            }
+
+            try {
+                handleWebSocketMessage(JSON.parse(event.data));
+            } catch (error) {
+                console.error('觀看端收到無效的信令資料:', error);
+            }
+        };
     
-        socket.onclose = function(event) {
+        ws.onclose = function(event) {
             clearTimeout(connectionTimeout);
+            if (socket !== ws) {
+                return;
+            }
+
+            socket = null;
+            window.socket = null;
             console.log('🔌 WebSocket 連接關閉:', event.code, event.reason);
-        isConnected = false;
-        updateConnectionStatus();
+            isConnected = false;
+            window.isConnected = false;
+            closeViewerPeerConnection();
+            updateConnectionStatus();
             
             // 根據關閉原因決定是否重連
-            if (event.code !== 1000) { // 非正常關閉
-                displaySystemMessage('❌ 連接意外斷開，正在重新連接...');
-        setTimeout(connectWebSocket, 3000);
+            if (event.code !== 1000 || reconnectAfterClose) {
+                if (!reconnectNoticeShown) {
+                    displaySystemMessage('❌ 連接意外斷開，正在重新連接...');
+                    reconnectNoticeShown = true;
+                }
+                scheduleWebSocketReconnect();
             } else {
                 displaySystemMessage('連接已關閉');
             }
-    };
+        };
     
-    socket.onerror = function(error) {
+        ws.onerror = function(error) {
+            if (socket !== ws) {
+                return;
+            }
+
             clearTimeout(connectionTimeout);
             console.error('❌ WebSocket 錯誤:', error);
             console.error('   錯誤詳細:', {
-                readyState: socket.readyState,
-                url: socket.url,
-                protocol: socket.protocol
+                readyState: ws.readyState,
+                url: ws.url,
+                protocol: ws.protocol
             });
-            
-            displaySystemMessage('❌ 連接錯誤，請檢查網絡連接和服務器狀態');
-            
-            // 如果是連接錯誤，稍後重試
-            if (socket.readyState === WebSocket.CONNECTING || socket.readyState === WebSocket.CLOSED) {
-                setTimeout(connectWebSocket, 5000);
-            }
         };
         
     } catch (error) {
         console.error('❌ 創建 WebSocket 連接失敗:', error);
-        displaySystemMessage('❌ 無法建立連接，請檢查服務器狀態');
-        setTimeout(connectWebSocket, 5000);
+        if (!reconnectNoticeShown) {
+            displaySystemMessage('❌ 連接意外斷開，正在重新連接...');
+            reconnectNoticeShown = true;
+        }
+        scheduleWebSocketReconnect();
     }
 }
+
+function scheduleWebSocketReconnect(delay) {
+    if (reconnectTimer || pageUnloading) {
+        return;
+    }
+
+    const retryDelay = delay || Math.min(1000 * (2 ** webSocketReconnectAttempts), 15000);
+    webSocketReconnectAttempts += 1;
+    reconnectTimer = setTimeout(() => {
+        reconnectTimer = null;
+        connectWebSocket();
+    }, retryDelay);
+}
+
+function closeViewerPeerConnection() {
+    if (peerSession) {
+        peerSession.close();
+    } else if (peerConnection) {
+        peerConnection.close();
+    }
+    peerSession = null;
+    peerConnection = null;
+    window.peerConnection = null;
+    const remoteVideo = document.getElementById('remoteVideo');
+    if (remoteVideo) {
+        remoteVideo.srcObject = null;
+    }
+}
+
+window.addEventListener('beforeunload', function() {
+    pageUnloading = true;
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+    }
+    closeViewerPeerConnection();
+    if (socket && socket.readyState < WebSocket.CLOSING) {
+        socket.close(1000, 'page_unload');
+    }
+});
 
 // 處理 WebSocket 消息
 function handleWebSocketMessage(data) {
@@ -647,6 +695,7 @@ function handleWebSocketMessage(data) {
     switch(data.type) {
         case 'viewer_joined':
             window.receivedViewerJoined = true;
+            window.isConnected = true;
             console.log('✅ 收到 viewer_joined 消息:', data);
             displaySystemMessage('✅ 已成功加入直播間');
             updateConnectionStatus();
@@ -679,16 +728,6 @@ function handleWebSocketMessage(data) {
                 displaySystemMessage('等待主播開始直播...');
             }
             
-            // 請求建立WebRTC連接（只請求一次）
-            if (socket && socket.readyState === WebSocket.OPEN && !window.webrtcRequestSent) {
-                console.log('📡 請求建立 WebRTC 連接');
-                window.webrtcRequestSent = true; // 標記已發送請求
-                socket.send(JSON.stringify({
-                    type: 'request_webrtc_connection',
-                    viewerId: viewerId,
-                    streamerId: targetStreamerId
-                }));
-            }
             break;
         case 'broadcaster_info':
             // 只處理當前觀看的主播
@@ -730,6 +769,28 @@ function handleWebSocketMessage(data) {
         case 'stream_end':
             handleStreamEnded();
             break;
+        case 'stream_track_reset':
+            closeViewerPeerConnection();
+            initializePeerConnection();
+            if (socket && socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({
+                    type: 'request_webrtc_connection',
+                    viewerId,
+                    streamerId: targetStreamerId,
+                    restart: true
+                }));
+            }
+            break;
+        case 'cohost_started':
+            window.cohostBroadcasterId = data.cohostBroadcasterId || null;
+            window.cohostName = data.cohostName || '另一位主播';
+            displaySystemMessage(`已與 ${window.cohostName} 進行雙主播連線`);
+            break;
+        case 'cohost_ended':
+            window.cohostBroadcasterId = null;
+            window.cohostName = null;
+            displaySystemMessage('雙主播連線已結束');
+            break;
         case 'title_update':
             handleTitleUpdate(data);
             break;
@@ -754,31 +815,58 @@ function handleWebSocketMessage(data) {
         case 'gift':
             handleGiftMessage(data);
             break;
+        case 'wallet_update':
+            updateWalletBalance(data.balance);
+            break;
         case 'viewer_count_update':
             updateViewerCount(data.count);
             break;
         case 'offer':
             window.receivedOffer = true;
+            remoteVideoTrackRoles = data.videoTrackRoles || {};
             console.log('✅ 收到 WebRTC offer');
-            handleOffer(data.offer);
+            if (window.requestTimeout) {
+                clearTimeout(window.requestTimeout);
+                window.requestTimeout = null;
+            }
+            handleOffer(data.offer, data.connectionId);
             updateConnectionStatus();
             break;
         case 'ice_candidate':
             window.receivedIceCandidate = true;
             console.log('✅ 收到 ICE candidate');
-            handleIceCandidate(data.candidate);
+            handleIceCandidate(data.candidate, data.connectionId);
             break;
         case 'ack':
             console.log('✅ 收到確認:', data);
             break;
         case 'error':
             console.error('❌ 服務器錯誤:', data.message);
+            if (data.recoverable ||
+                data.error === 'broadcaster_not_found' ||
+                data.event === 'request_music_stream_state' ||
+                data.event === 'request_tab_audio_state' ||
+                data.event === 'request_audio_stream_status') {
+                console.warn('忽略可恢復的音訊狀態錯誤:', data);
+                break;
+            }
             displaySystemMessage('❌ 服務器錯誤: ' + (data.message || '未知錯誤'));
             break;
-        case 'broadcaster_offline':
+        case 'broadcaster_offline': {
             console.log('📺 主播已離線');
+            closeViewerPeerConnection();
+            const offlineVideo = document.getElementById('remoteVideo');
+            const offlinePlaceholder = document.getElementById('videoPlaceholder');
+            const offlineStatus = document.getElementById('statusText');
+            if (offlineVideo) offlineVideo.style.display = 'none';
+            if (offlinePlaceholder) offlinePlaceholder.style.display = 'block';
+            if (offlineStatus) {
+                offlineStatus.textContent = '等待主播重新連線';
+                offlineStatus.className = 'status-text waiting';
+            }
             displaySystemMessage('📺 主播已離線，等待重新連接...');
             break;
+        }
         case 'connection_rejected':
             console.error('❌ 連接被拒絕:', data.reason);
             displaySystemMessage('❌ 連接被拒絕: ' + (data.reason || '未知原因'));
@@ -848,6 +936,17 @@ function handleWebSocketMessage(data) {
 // 處理直播開始
 function handleStreamStarted(data) {
     console.log('🎬 [DEBUG] handleStreamStarted 被調用:', data);
+    const hasActivePeerConnection = peerConnection &&
+        ['connected', 'connecting'].includes(peerConnection.connectionState);
+    if (!hasActivePeerConnection) {
+        window.receivedOffer = false;
+        window.receivedIceCandidate = false;
+        window.webrtcRequestSent = false;
+        if (window.requestTimeout) {
+            clearTimeout(window.requestTimeout);
+            window.requestTimeout = null;
+        }
+    }
     
     const streamVideo = document.getElementById('streamVideo');
     const videoPlaceholder = document.getElementById('videoPlaceholder');
@@ -958,9 +1057,10 @@ function handleStreamStarted(data) {
                 socket.send(JSON.stringify({
                     type: 'request_webrtc_connection',
                     viewerId: viewerId,
-                    streamerId: targetStreamerId
+                    streamerId: targetStreamerId,
+                    restart: true
                 }));
-                displaySystemMessage('🔄 正在请求视频连接...');
+                displaySystemMessage('🔄 正在請求視訊連線...');
             }
         }, 3000);
     }
@@ -1075,6 +1175,13 @@ function updateBroadcasterInfo(broadcasterInfo) {
 // 處理直播結束
 function handleStreamEnded() {
     console.log('直播結束');
+    if (window.requestTimeout) {
+        clearTimeout(window.requestTimeout);
+        window.requestTimeout = null;
+    }
+    window.receivedOffer = false;
+    window.receivedIceCandidate = false;
+    window.webrtcRequestSent = false;
     
     const videoPlaceholder = document.getElementById('videoPlaceholder');
     const remoteVideo = document.getElementById('remoteVideo');
@@ -1085,10 +1192,7 @@ function handleStreamEnded() {
     if (remoteVideo) remoteVideo.style.display = 'none';
     if (playPrompt) playPrompt.style.display = 'none';
     
-    if (peerConnection) {
-        peerConnection.close();
-        peerConnection = null;
-    }
+    closeViewerPeerConnection();
     
     displaySystemMessage('📺 直播已結束，感謝觀看！');
     
@@ -1115,9 +1219,50 @@ function handleStreamEnded() {
     }
 }
 
+function updateRemoteAudioButton() {
+    const remoteVideo = document.getElementById('remoteVideo');
+    const audioButton = document.getElementById('remoteAudioToggleBtn');
+    if (!remoteVideo || !audioButton) return;
+
+    const muted = remoteVideo.muted;
+    audioButton.setAttribute('aria-label', muted ? '開啟聲音' : '靜音');
+    audioButton.setAttribute('aria-pressed', String(!muted));
+    audioButton.title = muted ? '開啟聲音' : '靜音';
+    const icon = audioButton.querySelector('i');
+    if (icon) icon.className = muted ? 'fas fa-volume-mute' : 'fas fa-volume-up';
+}
+
+async function toggleRemoteAudio() {
+    const remoteVideo = document.getElementById('remoteVideo');
+    if (!remoteVideo || !remoteVideo.srcObject) return;
+
+    remoteVideo.muted = !remoteVideo.muted;
+    updateRemoteAudioButton();
+
+    if (!remoteVideo.muted) {
+        try {
+            await remoteVideo.play();
+        } catch (error) {
+            remoteVideo.muted = true;
+            updateRemoteAudioButton();
+            console.error('啟用遠端音訊播放失敗:', error);
+            displaySystemMessage('❌ 無法播放直播聲音，請檢查瀏覽器音訊設定');
+        }
+    }
+}
+
 // 初始化 WebRTC 連接 - 修復直播畫面顯示問題
 function initializePeerConnection() {
+    if (peerConnection && !['closed', 'failed'].includes(peerConnection.connectionState)) {
+        return peerConnection;
+    }
+    if (peerConnection || peerSession) {
+        closeViewerPeerConnection();
+    }
+
     console.log('初始化 WebRTC 連接');
+    const audioButton = document.getElementById('remoteAudioToggleBtn');
+    if (audioButton) audioButton.onclick = toggleRemoteAudio;
     
     const configuration = {
         iceServers: [
@@ -1182,6 +1327,16 @@ function initializePeerConnection() {
     };
     
     peerConnection = new RTCPeerConnection(configuration);
+    const activePeerConnection = peerConnection;
+    peerSession = new LiveConnectionCore.PeerSession(peerConnection, null);
+    const activePeerSession = peerSession;
+    window.peerConnection = peerConnection;
+    const receivedStream = new MediaStream();
+    const receivedVideoTracksByMid = new Map();
+    const additionalVideoElementsByTrackId = new Map();
+    receivedVideoTrackRolesById = new Map();
+    const getReceivedVideoTrackRole = track =>
+        receivedVideoTrackRolesById.get(track.id) || track.contentHint;
     
     // 檢查接收端編解碼器能力
     if (window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities) {
@@ -1209,6 +1364,8 @@ function initializePeerConnection() {
     }
     
     peerConnection.ontrack = function(event) {
+        if (peerConnection !== activePeerConnection || !event.track) return;
+
         console.log('收到遠程視頻流', event);
         console.log('🎬 軌道詳情:', {
             kind: event.track.kind,
@@ -1222,9 +1379,59 @@ function initializePeerConnection() {
         const videoPlaceholder = document.getElementById('videoPlaceholder');
         const playPrompt = document.getElementById('playPrompt');
         const streamVideo = document.getElementById('streamVideo');
+        const syncScreenShareAspectRatio = () => {
+            if (!streamVideo?.classList.contains('screen-share-layout') ||
+                !remoteVideo.videoWidth || !remoteVideo.videoHeight) {
+                return;
+            }
+            const aspectRatio = remoteVideo.videoWidth / remoteVideo.videoHeight;
+            streamVideo.style.setProperty(
+                '--shared-screen-aspect-ratio',
+                `${remoteVideo.videoWidth} / ${remoteVideo.videoHeight}`
+            );
+            streamVideo.style.setProperty(
+                '--shared-screen-layout-aspect-ratio',
+                String(aspectRatio * 2)
+            );
+        };
         
-        if (remoteVideo && event.streams && event.streams[0]) {
-            const stream = event.streams[0];
+        if (event.track.kind === 'audio') {
+            const audioButton = document.getElementById('remoteAudioToggleBtn');
+            if (audioButton) audioButton.hidden = false;
+            updateRemoteAudioButton();
+        }
+
+        if (remoteVideo) {
+            const mid = event.transceiver && event.transceiver.mid;
+            const trackRole = mid !== null && mid !== undefined
+                ? remoteVideoTrackRoles[mid]
+                : null;
+            const existingTrack = event.track.kind === 'video' && mid !== null && mid !== undefined
+                ? receivedVideoTracksByMid.get(mid)
+                : null;
+            if (existingTrack && existingTrack.id !== event.track.id) {
+                receivedStream.removeTrack(existingTrack);
+                receivedVideoTrackRolesById.delete(existingTrack.id);
+            }
+            if (event.track.kind === 'video' && trackRole === 'inactive') {
+                const inactiveTrack = existingTrack || event.track;
+                receivedStream.removeTrack(inactiveTrack);
+                receivedVideoTracksByMid.delete(mid);
+                receivedVideoTrackRolesById.set(inactiveTrack.id, 'inactive');
+                return;
+            }
+            if (event.track.kind === 'video') {
+                if (trackRole) {
+                    receivedVideoTrackRolesById.set(event.track.id, trackRole);
+                }
+                if (mid !== null && mid !== undefined) {
+                    receivedVideoTracksByMid.set(mid, event.track);
+                }
+            }
+            if (!receivedStream.getTracks().some(track => track.id === event.track.id)) {
+                receivedStream.addTrack(event.track);
+            }
+            const stream = receivedStream;
             console.log('📺 設置視頻流到 video 元素');
             console.log('🔍 流詳情:', {
                 id: stream.id,
@@ -1234,9 +1441,18 @@ function initializePeerConnection() {
             });
             
             // 檢查視頻軌道詳情
-            const videoTracks = stream.getVideoTracks();
+            const videoTracks = stream.getVideoTracks().filter(track =>
+                getReceivedVideoTrackRole(track) !== 'inactive'
+            );
+            const getTrackRole = track => getReceivedVideoTrackRole(track) || '';
+            const screenTracks = videoTracks.filter(track =>
+                ['screen', 'cohost-screen'].includes(getTrackRole(track))
+            );
+            const mainVideoTrack = screenTracks[0] || videoTracks.find(track =>
+                ['camera', 'camera-pip', 'cohost-camera', 'cohost-composite'].includes(getTrackRole(track))
+            ) || videoTracks[0];
             if (videoTracks.length > 0) {
-                const videoTrack = videoTracks[0];
+                const videoTrack = mainVideoTrack;
                 console.log('🎥 視頻軌道詳情:', {
                     kind: videoTrack.kind,
                     id: videoTrack.id,
@@ -1252,92 +1468,140 @@ function initializePeerConnection() {
                     console.log('⚙️ 視頻設定:', settings);
                 }
 
-                // 處理第二個視訊軌道（畫中畫模式）
-                if (videoTracks.length > 1) {
-                    console.log('🎥 檢測到第二個視訊軌道，啟用畫中畫模式');
-                    const pipTrack = videoTracks[1];
-                    let pipVideo = document.getElementById('pipVideo');
-                    let pipWrapper = document.getElementById('pipVideoWrapper');
-                    
-                    const container = document.getElementById('streamVideo');
-                    if (!pipWrapper) {
-                        pipWrapper = document.createElement('div');
-                        pipWrapper.id = 'pipVideoWrapper';
-                    }
-
-                    pipWrapper.style.position = 'absolute';
-                    pipWrapper.style.bottom = '40px';
-                    pipWrapper.style.right = '20px';
-                    pipWrapper.style.width = '30%';
-                    pipWrapper.style.maxWidth = '400px';
-                    pipWrapper.style.borderRadius = '12px';
-                    pipWrapper.style.boxShadow = '0 8px 24px rgba(0,0,0,0.5)';
-                    pipWrapper.style.zIndex = '100';
-                    pipWrapper.style.border = '2px solid rgba(255, 255, 255, 0.8)';
-                    pipWrapper.style.transition = 'all 0.3s ease';
-                    pipWrapper.style.backgroundColor = 'black';
-                    pipWrapper.style.overflow = 'visible';
-
-                    if (container) {
-                        if (window.getComputedStyle(container).position === 'static') {
-                            container.style.position = 'relative';
-                        }
-                        if (pipWrapper.parentElement !== container) {
-                            container.appendChild(pipWrapper);
-                            console.log('✅ 已將畫中畫移至 streamVideo 容器');
+                const secondaryScreenTrack = screenTracks.find(track =>
+                    track.id !== mainVideoTrack.id
+                );
+                const cameraTracks = videoTracks.filter(track =>
+                    track.id !== mainVideoTrack.id &&
+                    track.id !== secondaryScreenTrack?.id &&
+                    ['camera', 'camera-pip', 'cohost-camera'].includes(getTrackRole(track))
+                );
+                const secondaryTrack = secondaryScreenTrack || cameraTracks.shift() ||
+                    videoTracks.find(track =>
+                        track.id !== mainVideoTrack.id &&
+                        track.id !== secondaryScreenTrack?.id
+                    );
+                streamVideo?.classList.toggle('screen-share-layout', Boolean(secondaryScreenTrack));
+                if (secondaryTrack) {
+                    const pipVideo = document.getElementById('pipVideo') ||
+                        document.createElement('video');
+                    pipVideo.id = 'pipVideo';
+                    pipVideo.autoplay = true;
+                    pipVideo.playsInline = true;
+                    pipVideo.muted = true;
+                    pipVideo.className = secondaryScreenTrack
+                        ? 'secondary-screen-video'
+                        : `camera-pip-video ${getTrackRole(secondaryTrack) === 'cohost-camera'
+                            ? 'camera-pip-cohost'
+                            : 'camera-pip-host'}`;
+                    pipVideo.style.display = 'block';
+                    if (secondaryScreenTrack) {
+                        if (pipVideo.parentElement !== streamVideo) {
+                            streamVideo?.appendChild(pipVideo);
                         }
                     } else {
-                        console.warn('⚠️ 找不到 streamVideo 容器，降級使用 body');
-                        document.body.appendChild(pipWrapper);
+                        let cameraPipStack = document.getElementById('cameraPipStack');
+                        if (!cameraPipStack) {
+                            cameraPipStack = document.createElement('div');
+                            cameraPipStack.id = 'cameraPipStack';
+                            cameraPipStack.className = 'camera-pip-stack';
+                            streamVideo?.appendChild(cameraPipStack);
+                        }
+                        if (pipVideo.parentElement !== cameraPipStack) {
+                            cameraPipStack.appendChild(pipVideo);
+                        }
                     }
-
-                    if (!pipVideo) {
-                        pipVideo = document.createElement('video');
-                        pipVideo.id = 'pipVideo';
-                        pipVideo.autoplay = true;
-                        pipVideo.playsInline = true;
-                        pipVideo.muted = true;
-                        pipVideo.style.width = '100%';
-                        pipVideo.style.height = 'auto';
-                        pipVideo.style.display = 'block';
-                        pipVideo.style.borderRadius = '12px';
+                    if (secondaryScreenTrack) {
+                        pipVideo.onloadedmetadata = syncScreenShareAspectRatio;
                     }
-                    if (pipVideo.parentElement !== pipWrapper) {
-                        pipWrapper.appendChild(pipVideo);
-                    }
-                    
-                    const pipStream = new MediaStream([pipTrack]);
-                    pipVideo.srcObject = pipStream;
+                    pipVideo.srcObject = new MediaStream([secondaryTrack]);
                     pipVideo.style.display = 'block';
-                    pipWrapper.style.display = 'block';
-                    attachOverlayToPip(pipWrapper);
-                    
-                    pipTrack.onended = () => {
-                        console.log('畫中畫軌道結束');
-                        if (pipVideo) {
-                            pipVideo.style.display = 'none';
-                        }
-                        if (pipWrapper) {
-                            pipWrapper.style.display = 'none';
-                        }
-                        attachOverlayToPip(null);
-                    };
                 } else {
                     const pipVideo = document.getElementById('pipVideo');
-                    const pipWrapper = document.getElementById('pipVideoWrapper');
                     if (pipVideo) {
+                        pipVideo.srcObject = null;
                         pipVideo.style.display = 'none';
                     }
-                    if (pipWrapper) {
-                        pipWrapper.style.display = 'none';
-                    }
-                    attachOverlayToPip(null);
                 }
+                const extraTracks = videoTracks.filter(track =>
+                    track.id !== mainVideoTrack.id && track.id !== secondaryTrack?.id
+                );
+                const activeExtraTrackIds = new Set(extraTracks.map(track => track.id));
+                extraTracks.forEach(track => {
+                    let extraVideo = additionalVideoElementsByTrackId.get(track.id);
+                    if (!extraVideo) {
+                        extraVideo = document.createElement('video');
+                        extraVideo.autoplay = true;
+                        extraVideo.playsInline = true;
+                        extraVideo.muted = true;
+                        additionalVideoElementsByTrackId.set(track.id, extraVideo);
+                    }
+                    const role = getTrackRole(track);
+                    if (role === 'screen' || role === 'cohost-screen') {
+                        extraVideo.className = 'additional-stream-video secondary-screen-video';
+                        if (extraVideo.parentElement !== streamVideo) {
+                            streamVideo?.appendChild(extraVideo);
+                        }
+                    } else {
+                        extraVideo.className = `additional-stream-video camera-pip-video ${
+                            role === 'cohost-camera' ? 'camera-pip-cohost' : 'camera-pip-host'
+                        }`;
+                        let cameraPipStack = document.getElementById('cameraPipStack');
+                        if (!cameraPipStack) {
+                            cameraPipStack = document.createElement('div');
+                            cameraPipStack.id = 'cameraPipStack';
+                            cameraPipStack.className = 'camera-pip-stack';
+                            streamVideo?.appendChild(cameraPipStack);
+                        }
+                        if (extraVideo.parentElement !== cameraPipStack) {
+                            cameraPipStack.appendChild(extraVideo);
+                        }
+                    }
+                    extraVideo.srcObject = new MediaStream([track]);
+                    extraVideo.style.display = 'block';
+                });
+                additionalVideoElementsByTrackId.forEach((video, trackId) => {
+                    if (!activeExtraTrackIds.has(trackId)) {
+                        video.srcObject = null;
+                        video.remove();
+                        additionalVideoElementsByTrackId.delete(trackId);
+                    }
+                });
             } else {
                 console.warn('⚠️ 沒有視頻軌道在流中');
+                streamVideo?.classList.remove('screen-share-layout');
+                const pipVideo = document.getElementById('pipVideo');
+                if (pipVideo) {
+                    pipVideo.srcObject = null;
+                    pipVideo.style.display = 'none';
+                }
             }
             
-            remoteVideo.srcObject = stream;
+            if (remoteVideo.srcObject !== stream) {
+                remoteVideo.srcObject = stream;
+            }
+            const primaryTrack = mainVideoTrack;
+            if (primaryTrack && remoteVideo.srcObject?.getVideoTracks()[0]?.id !== primaryTrack.id) {
+                const primaryStream = new MediaStream([primaryTrack]);
+                remoteVideo.srcObject = primaryStream;
+            }
+            event.track.addEventListener('ended', () => {
+                receivedStream.removeTrack(event.track);
+                if (event.track.kind === 'video') {
+                    const mid = event.transceiver && event.transceiver.mid;
+                    if (mid !== null && mid !== undefined) {
+                        receivedVideoTracksByMid.delete(mid);
+                    }
+                    receivedVideoTrackRolesById.delete(event.track.id);
+                }
+                if (event.track.kind === 'audio') {
+                    const audioButton = document.getElementById('remoteAudioToggleBtn');
+                    if (audioButton) {
+                        audioButton.hidden = !receivedStream.getAudioTracks().some(track => track.readyState === 'live');
+                    }
+                    updateRemoteAudioButton();
+                }
+            }, { once: true });
             
             // 確保視頻容器有 live 類別（CSS 要求）
             if (streamVideo && !streamVideo.classList.contains('live')) {
@@ -1354,6 +1618,19 @@ function initializePeerConnection() {
                 console.log('✅ 視頻元數據已載入');
                 console.log('📏 視頻尺寸:', remoteVideo.videoWidth, 'x', remoteVideo.videoHeight);
                 console.log('⏱️ 視頻時長:', remoteVideo.duration);
+
+                if (remoteVideo.videoWidth && remoteVideo.videoHeight) {
+                    const aspectRatio = remoteVideo.videoWidth / remoteVideo.videoHeight;
+                    const streamVideo = document.getElementById('streamVideo');
+                    if (streamVideo) {
+                        if (streamVideo.classList.contains('screen-share-layout')) {
+                            syncScreenShareAspectRatio();
+                        } else {
+                            streamVideo.style.aspectRatio = String(aspectRatio);
+                        }
+                    }
+                    remoteVideo.style.aspectRatio = String(aspectRatio);
+                }
                 
                 if (remoteVideo.videoWidth === 0 || remoteVideo.videoHeight === 0) {
                     console.warn('⚠️ 視頻尺寸為 0，可能是解碼問題');
@@ -1367,6 +1644,8 @@ function initializePeerConnection() {
                 console.log('✅ 視頻數據已載入，準備播放');
                 // displaySystemMessage('🎬 視頻數據已載入');
             };
+            remoteVideo.onresize = syncScreenShareAspectRatio;
+            syncScreenShareAspectRatio();
             
             remoteVideo.oncanplay = function() {
                 console.log('✅ 視頻可以開始播放');
@@ -1427,6 +1706,7 @@ function initializePeerConnection() {
                                 // 嘗試播放以觸發用戶互動檢查
                                 await remoteVideo.play();
                                 remoteVideo.muted = false;
+                                updateRemoteAudioButton();
                                 console.log('✅ 已取消靜音');
                             }
                         } catch (unmuteError) {
@@ -1489,36 +1769,23 @@ function initializePeerConnection() {
         }
     };
     
-    peerConnection.onicecandidate = function(event) {
-        if (event.candidate && socket && isConnected) {
-            console.log('🎯 觀眾發送 ICE 候選給主播:', event.candidate.type);
-            socket.send(JSON.stringify({
-                type: 'ice_candidate',
-                candidate: event.candidate,
-                viewerId: viewerId,
-                streamerId: targetStreamerId  // 添加目標主播ID
-            }));
-        } else if (!event.candidate) {
-            console.log('✅ 觀眾 ICE 候選收集完成');
-        }
-    };
-    
     peerConnection.onconnectionstatechange = function() {
-        console.log('WebRTC 連接狀態變更:', peerConnection.connectionState);
+        if (peerConnection !== activePeerConnection) return;
+        console.log('WebRTC 連接狀態變更:', activePeerConnection.connectionState);
         updateConnectionStatus();
         
-        if (peerConnection.connectionState === 'connected') {
+        if (activePeerConnection.connectionState === 'connected') {
             console.log('✅ WebRTC 連接已建立');
             // displaySystemMessage('🎬 視頻串流已連接');
             // 重置重試計數器
             reconnectAttempts = 0;
-        } else if (peerConnection.connectionState === 'connecting') {
+        } else if (activePeerConnection.connectionState === 'connecting') {
             console.log('🔄 WebRTC 正在連接...');
             // displaySystemMessage('🔄 正在建立視頻連接...');
-        } else if (peerConnection.connectionState === 'disconnected') {
+        } else if (activePeerConnection.connectionState === 'disconnected') {
             console.log('⚠️ WebRTC 連接已斷開');
             // displaySystemMessage('⚠️ 視頻串流已斷開');
-        } else if (peerConnection.connectionState === 'failed') {
+        } else if (activePeerConnection.connectionState === 'failed') {
             console.error('❌ WebRTC 連接失敗');
             // displaySystemMessage('❌ 視頻連接失敗，正在重試...');
             
@@ -1527,26 +1794,15 @@ function initializePeerConnection() {
                 reconnectAttempts++;
                 setTimeout(() => {
                     console.log(`🔄 嘗試重新建立 WebRTC 連接 (${reconnectAttempts}/${maxReconnectAttempts})`);
-                    if (socket && socket.readyState === WebSocket.OPEN) {
-                        // 清理舊的連接
-                        if (peerConnection) {
-                            peerConnection.close();
-                        }
-                        
-                        // 重新初始化 PeerConnection
+                    if (socket && socket.readyState === WebSocket.OPEN &&
+                        peerConnection === activePeerConnection) {
+                        closeViewerPeerConnection();
                         initializePeerConnection();
-                        
-                        // 重新發送加入請求
                         socket.send(JSON.stringify({
-                            type: 'viewer_join',
+                            type: 'request_webrtc_connection',
                             viewerId: viewerId,
                             streamerId: targetStreamerId,
-                            userInfo: currentUser && !currentUser.isGuest ? {
-                                displayName: currentUser.displayName,
-                                avatarUrl: currentUser.avatarUrl || null,
-                                isLoggedIn: true,
-                                isGuest: false
-                            } : { displayName: `觀眾${viewerId.substr(-3)}`, avatarUrl: null, isGuest: true }
+                            restart: true
                         }));
                         
                         displaySystemMessage(`🔄 正在重新連接... (${reconnectAttempts}/${maxReconnectAttempts})`);
@@ -1591,7 +1847,7 @@ function initializePeerConnection() {
     
     // 添加 ICE 候選處理 - 增強 NAT 診斷
     peerConnection.onicecandidate = function(event) {
-        if (event.candidate) {
+        if (event.candidate && socket && socket.readyState === WebSocket.OPEN) {
             const candidate = event.candidate;
             console.log('🎯 觀眾生成 ICE 候選:', {
                 type: candidate.type,
@@ -1616,14 +1872,13 @@ function initializePeerConnection() {
                 console.log('🎭 對等反射候選');
             }
             
-            if (socket && socket.readyState === WebSocket.OPEN) {
-                socket.send(JSON.stringify({
-                    type: 'ice_candidate',
-                    candidate: event.candidate,
-                    viewerId: viewerId,
-                    streamerId: targetStreamerId
-                }));
-            }
+            socket.send(JSON.stringify({
+                type: 'ice_candidate',
+                candidate: typeof candidate.toJSON === 'function' ? candidate.toJSON() : candidate,
+                viewerId: viewerId,
+                streamerId: targetStreamerId,
+                connectionId: activePeerSession.connectionId
+            }));
         } else {
             console.log('✅ 觀眾 ICE 候選收集完成');
             
@@ -1659,7 +1914,7 @@ function initializePeerConnection() {
 }
 
 // 處理 WebRTC Offer
-async function handleOffer(offer) {
+async function handleOffer(offer, connectionId) {
     console.log('處理 WebRTC Offer');
     
     if (!peerConnection) {
@@ -1667,9 +1922,24 @@ async function handleOffer(offer) {
     }
     
     try {
-        await peerConnection.setRemoteDescription(offer);
-        const answer = await peerConnection.createAnswer();
-        await peerConnection.setLocalDescription(answer);
+        const activePeerSession = peerSession;
+        const applied = await activePeerSession.setRemoteDescription(offer, connectionId);
+        if (!applied || peerSession !== activePeerSession) {
+            return;
+        }
+        peerConnection.getTransceivers().forEach(transceiver => {
+            if (transceiver.receiver.track.kind !== 'video' || transceiver.mid === null) {
+                return;
+            }
+            const role = remoteVideoTrackRoles[transceiver.mid];
+            if (role && role !== 'inactive') {
+                receivedVideoTrackRolesById.set(transceiver.receiver.track.id, role);
+            } else if (role === 'inactive') {
+                receivedVideoTrackRolesById.set(transceiver.receiver.track.id, 'inactive');
+            }
+        });
+        const answer = await activePeerSession.createLocalDescription('answer');
+        if (!answer) return;
         
         if (socket && isConnected) {
             console.log('📤 觀眾發送 WebRTC Answer 給主播');
@@ -1677,7 +1947,8 @@ async function handleOffer(offer) {
                 type: 'answer',
                 answer: answer,
                 viewerId: viewerId,
-                streamerId: targetStreamerId  // 添加目標主播ID
+                streamerId: targetStreamerId,
+                connectionId: activePeerSession.connectionId
             }));
             
             // displaySystemMessage('✅ 已回應主播連接請求');
@@ -1689,13 +1960,25 @@ async function handleOffer(offer) {
 }
 
 // 處理 ICE Candidate
-async function handleIceCandidate(candidate) {
-    if (peerConnection) {
+async function handleIceCandidate(candidate, connectionId) {
+    if (peerSession) {
         try {
-            await peerConnection.addIceCandidate(candidate);
+            const added = await peerSession.addRemoteCandidate(candidate, connectionId);
+            if (!added) {
+                console.warn('忽略過期或無效的 ICE candidate');
+            }
         } catch (error) {
             console.error('添加 ICE candidate 失敗:', error);
         }
+    }
+}
+
+function appendViewerChatMessage(chatMessages, messageElement) {
+    const shouldFollowNewMessages =
+        chatMessages.scrollHeight - chatMessages.scrollTop - chatMessages.clientHeight <= 24;
+    chatMessages.appendChild(messageElement);
+    if (shouldFollowNewMessages) {
+        chatMessages.scrollTop = chatMessages.scrollHeight;
     }
 }
 
@@ -1724,8 +2007,7 @@ function displayChatMessage(data) {
         </div>
     `;
     
-    chatMessages.appendChild(messageElement);
-    chatMessages.scrollTop = chatMessages.scrollHeight;
+    appendViewerChatMessage(chatMessages, messageElement);
 
     if (typeof window.displayOverlayMessage === 'function') {
         window.displayOverlayMessage({
@@ -1875,8 +2157,107 @@ function updateConnectionStatus() {
     }
 }
 
+function setupVideoViewControls() {
+    const viewerContainer = document.querySelector('.viewer-container');
+    const theaterModeBtn = document.getElementById('theaterModeBtn');
+    const fullscreenBtn = document.getElementById('fullscreenBtn');
+    const chatOverlayToggleBtn = document.getElementById('chatOverlayToggleBtn');
+    const streamVideo = document.getElementById('streamVideo');
+
+    if (!viewerContainer || !theaterModeBtn || !fullscreenBtn || !chatOverlayToggleBtn) {
+        return;
+    }
+
+    const isFullscreen = () =>
+        document.fullscreenElement === viewerContainer ||
+        document.webkitFullscreenElement === viewerContainer;
+
+    const setChatOverlayVisible = visible => {
+        viewerContainer.classList.toggle('chat-overlay-hidden', !visible);
+        chatOverlayToggleBtn.setAttribute('aria-pressed', String(visible));
+        chatOverlayToggleBtn.setAttribute(
+            'aria-label',
+            visible ? '隱藏嵌入聊天室' : '顯示嵌入聊天室'
+        );
+        chatOverlayToggleBtn.title = visible ? '隱藏嵌入聊天室' : '顯示嵌入聊天室';
+    };
+
+    const updateControls = () => {
+        const theaterMode = viewerContainer.classList.contains('theater-mode');
+        const fullscreen = isFullscreen();
+        const expanded = theaterMode || fullscreen;
+
+        theaterModeBtn.setAttribute('aria-pressed', String(theaterMode));
+        theaterModeBtn.setAttribute('aria-label', theaterMode ? '退出劇院模式' : '劇院模式');
+        theaterModeBtn.title = theaterMode ? '退出劇院模式' : '劇院模式';
+        theaterModeBtn.innerHTML = `<i class="fas ${theaterMode ? 'fa-compress-alt' : 'fa-expand-alt'}" aria-hidden="true"></i>`;
+
+        fullscreenBtn.setAttribute('aria-pressed', String(fullscreen));
+        fullscreenBtn.setAttribute('aria-label', fullscreen ? '退出全螢幕' : '全螢幕觀看');
+        fullscreenBtn.title = fullscreen ? '退出全螢幕' : '全螢幕觀看';
+        fullscreenBtn.innerHTML = `<i class="fas ${fullscreen ? 'fa-compress' : 'fa-expand'}" aria-hidden="true"></i>`;
+
+        chatOverlayToggleBtn.hidden = !expanded;
+    };
+
+    theaterModeBtn.addEventListener('click', () => {
+        const theaterMode = viewerContainer.classList.toggle('theater-mode');
+        if (theaterMode) {
+            setChatOverlayVisible(true);
+        }
+        updateControls();
+    });
+
+    const toggleFullscreen = async () => {
+        try {
+            if (isFullscreen()) {
+                const exitFullscreen = document.exitFullscreen || document.webkitExitFullscreen;
+                if (exitFullscreen) {
+                    await exitFullscreen.call(document);
+                }
+                return;
+            }
+
+            setChatOverlayVisible(true);
+            const requestFullscreen =
+                viewerContainer.requestFullscreen || viewerContainer.webkitRequestFullscreen;
+            if (!requestFullscreen) {
+                viewerContainer.classList.add('theater-mode');
+                displaySystemMessage('此瀏覽器不支援全螢幕，已切換至劇院模式');
+                updateControls();
+                return;
+            }
+            await requestFullscreen.call(viewerContainer);
+        } catch (error) {
+            console.error('切換全螢幕失敗:', error);
+            displaySystemMessage('無法切換全螢幕，請確認瀏覽器允許此操作');
+        }
+    };
+
+    fullscreenBtn.addEventListener('click', toggleFullscreen);
+
+    chatOverlayToggleBtn.addEventListener('click', () => {
+        setChatOverlayVisible(chatOverlayToggleBtn.getAttribute('aria-pressed') !== 'true');
+    });
+
+    document.addEventListener('fullscreenchange', updateControls);
+    document.addEventListener('webkitfullscreenchange', updateControls);
+
+    if (streamVideo) {
+        streamVideo.addEventListener('dblclick', event => {
+            if (event.target.closest('.video-player-controls, .play-prompt')) {
+                return;
+            }
+            toggleFullscreen();
+        });
+    }
+
+    updateControls();
+}
+
 // 設置事件監聽器
 function setupEventListeners() {
+    setupVideoViewControls();
     // 聊天事件監聽器已移除，由ChatSystem完全處理
 }
 
@@ -1957,10 +2338,9 @@ function updateViewerCount(count) {
 function toggleUserMenu() {
     console.log('toggleUserMenu 被調用，currentUser:', currentUser);
     
-    // 如果是訪客模式，直接跳轉到登入頁面
+    // 如果沒有選擇觀眾身份，返回入口頁
     if (!currentUser || currentUser.isGuest) {
-        console.log('訪客點擊頭像，跳轉到登入頁面');
-        window.location.href = 'login.html';
+        window.location.href = 'preview.html';
         return;
     }
     
@@ -2019,10 +2399,10 @@ function toggleUserMenu() {
             <i class="fas fa-info-circle"></i>
             關於平台
         </a>
-        <div class="menu-link" onclick="logout()">
+        <a href="#" onclick="logout(); event.preventDefault();" class="menu-link logout">
             <i class="fas fa-sign-out-alt"></i>
-            登出
-        </div>
+            退出
+        </a>
     `;
     
     userAvatar.style.position = 'relative';
@@ -2061,23 +2441,8 @@ function getCurrentUserName() {
 }
 
 // 登出功能
-async function logout() {
-    try {
-        const response = await fetch('/api/auth/logout', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-        
-        if (response.ok) {
-            window.location.href = 'index.html';
-        } else {
-            console.error('登出失敗');
-        }
-    } catch (error) {
-        console.error('登出錯誤:', error);
-    }
+function logout() {
+    window.participantStore.clear();
 }
 
 // 添加诊断和调试功能
@@ -2202,10 +2567,7 @@ window.forceReconnect = function() {
     console.log('强制重新连接...');
     
     // 关闭现有连接
-    if (peerConnection) {
-        peerConnection.close();
-        peerConnection = null;
-    }
+    closeViewerPeerConnection();
     
     // 重置视频元素
     const remoteVideo = document.getElementById('remoteVideo');
@@ -2351,8 +2713,7 @@ window.enableAutoplay = function() {
                         <div class="message-text">🎬 视频已开始播放</div>
                     </div>
                 `;
-                chatMessages.appendChild(messageElement);
-                chatMessages.scrollTop = chatMessages.scrollHeight;
+                appendViewerChatMessage(chatMessages, messageElement);
             }
         }).catch(error => {
             console.error('手动播放失败:', error);
@@ -2376,41 +2737,17 @@ window.requestStream = function() {
     // 重置重試計數器（手動請求時）
     reconnectAttempts = 0;
     
-    // 發送觀看者加入請求
-    const joinMessage = {
-        type: 'viewer_join',
+    closeViewerPeerConnection();
+    initializePeerConnection();
+    socket.send(JSON.stringify({
+        type: 'request_webrtc_connection',
         viewerId: viewerId,
         streamerId: targetStreamerId,
-        userInfo: currentUser && !currentUser.isGuest ? {
-            displayName: currentUser.displayName,
-            avatarUrl: currentUser.avatarUrl || null,
-            isLoggedIn: true,
-            isGuest: false
-        } : { displayName: `觀眾${viewerId.substr(-3)}`, avatarUrl: null, isGuest: true },
+        restart: true,
         timestamp: Date.now()
-    };
-    
-    console.log('發送觀看者加入請求:', joinMessage);
-    socket.send(JSON.stringify(joinMessage));
-    
-    // 發送請求直播流消息
-    const requestMessage = {
-        type: 'request_stream',
-        viewerId: viewerId,
-        streamerId: targetStreamerId,
-        timestamp: Date.now()
-    };
-    
-    console.log('發送請求直播流消息:', requestMessage);
-    socket.send(JSON.stringify(requestMessage));
+    }));
     
     displaySystemMessage('📡 已發送直播請求，等待主播回應...');
-    
-    // 重置 WebRTC 連接
-    if (peerConnection) {
-        peerConnection.close();
-    }
-    initializePeerConnection();
 };
 
 // 網路品質檢測功能
@@ -2739,8 +3076,15 @@ function sendGift(giftType) {
         return;
     }
     
-    // 這裡可以添加扣除金幣的邏輯
-    // 目前先直接發送
+    const cost = GIFT_COSTS[giftType];
+    if (!Number.isInteger(cost)) {
+        alert('無效的禮物');
+        return;
+    }
+    if (walletBalance < cost) {
+        alert(`餘額不足，這個禮物需要 ${cost} 幣`);
+        return;
+    }
     
     const message = {
         type: 'gift',
@@ -2766,6 +3110,31 @@ function closeTopUpModal() {
 }
 
 let selectedAmount = 0;
+let walletBalance = 0;
+
+const GIFT_COSTS = {
+    heart: 0,
+    rocket: 100,
+    diamond: 500,
+    car: 1000
+};
+
+function updateWalletBalance(balance) {
+    walletBalance = Number.isFinite(balance) ? balance : 0;
+    const amountElement = document.getElementById('walletBalanceAmount');
+    if (amountElement) {
+        amountElement.textContent = walletBalance.toLocaleString();
+    }
+
+    document.querySelectorAll('.gift-btn').forEach(button => {
+        const giftType = button.getAttribute('data-gift-type');
+        const cost = GIFT_COSTS[giftType];
+        if (Number.isInteger(cost)) {
+            button.disabled = walletBalance < cost;
+            button.title = cost === 0 ? '送愛心（免費）' : `送禮物（${cost} 幣）`;
+        }
+    });
+}
 
 function selectTopUp(amount) {
     selectedAmount = amount;
@@ -2787,9 +3156,17 @@ function processTopUp() {
         return;
     }
     
-    alert(`成功儲值 ${selectedAmount} 幣！(模擬)`);
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+        alert('尚未連接到服務器，無法儲值');
+        return;
+    }
+    socket.send(JSON.stringify({
+        type: 'wallet_topup',
+        viewerId,
+        amount: selectedAmount
+    }));
+    alert(`已送出儲值 ${selectedAmount} 幣`);
     closeTopUpModal();
-    // 這裡可以添加實際的儲值API調用
 }
 
 // 點擊模態框外部關閉

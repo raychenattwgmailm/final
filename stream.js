@@ -26,21 +26,13 @@ document.addEventListener('DOMContentLoaded', async () => {
 
 // 載入當前用戶
 async function loadCurrentUser() {
-    try {
-        const response = await fetch('/api/user/current');
-        const data = await response.json();
-        
-        if (data.success) {
-            currentUser = data.user;
-            console.log('主播用戶信息已載入:', currentUser);
-        } else {
-            console.log('用戶未登入，使用默認身份');
-            currentUser = { displayName: '主播', username: '主播' };
-        }
-    } catch (error) {
-        console.error('載入用戶信息失敗:', error);
-        currentUser = { displayName: '主播', username: '主播' };
+    const participant = window.participantStore && window.participantStore.require('host');
+    if (!participant) {
+        return;
     }
+    currentUser = participant;
+    window.currentUser = participant;
+    console.log('主持人資訊已載入:', currentUser);
 }
 
 // 連接 WebSocket

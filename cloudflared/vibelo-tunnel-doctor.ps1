@@ -66,7 +66,7 @@ function Start-TunnelWindow([string]$tunnelName) {
     Start-Process -FilePath 'powershell.exe' -ArgumentList @('-NoExit','-ExecutionPolicy','Bypass','-Command', $cmd) | Out-Null
 }
 
-Write-Section 'VibeLo Tunnel Doctor'
+Write-Section 'Live platform Tunnel Doctor'
 Write-Host "Hostname:   $Hostname" -ForegroundColor White
 Write-Host "Origin:     http://$OriginHost`:$OriginPort" -ForegroundColor White
 Write-Host "TunnelName: $TunnelName" -ForegroundColor White

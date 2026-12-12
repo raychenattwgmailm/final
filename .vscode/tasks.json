@@ -1,0 +1,621 @@
+{
+	"version": "2.0.0",
+	"tasks": [
+		{
+			"label": "Test live connection",
+			"type": "shell",
+			"command": "npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Check JavaScript syntax",
+			"type": "shell",
+			"command": "node --check viewer.js && node --check browse.js && node --check livestream-platform.js && node --check server.js && node --check test/live-connection.test.js",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Check final changes",
+			"type": "shell",
+			"command": "git --no-pager diff --check && git --no-pager status --short",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Validate cleaned platform",
+			"type": "shell",
+			"command": "node --check server.js && node --check viewer.js && node --check browse.js && node --check livestream-platform.js && node --check script.js && node --check test/live-connection.test.js && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Check cleaned diff",
+			"type": "shell",
+			"command": "git --no-pager diff --check && git --no-pager status --short",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Validate performance cleanup",
+			"type": "shell",
+			"command": "node --check server.js && node --check viewer.js && node --check viewer-effects.js && node --check livestream-platform.js && node --check script.js && node --check music-stream-fix.js && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Check performance diff",
+			"type": "shell",
+			"command": "git --no-pager diff --check && git --no-pager status --short",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Verify initial viewer errors",
+			"type": "shell",
+			"command": "node --check server.js && node --check viewer.js && node --check test/live-connection.test.js && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Check viewer error fix",
+			"type": "shell",
+			"command": "git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Verify consolidated audio sync",
+			"type": "shell",
+			"command": "node --check server.js && node --check viewer.js && node --check music-stream-fix.js && node --check test/live-connection.test.js && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Check audio error fix",
+			"type": "shell",
+			"command": "git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Verify no initial audio requests",
+			"type": "shell",
+			"command": "node --check server.js && node --check viewer.js && node --check music-stream-fix.js && node --check test/live-connection.test.js && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Check final viewer error fix",
+			"type": "shell",
+			"command": "git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Update dependencies",
+			"type": "shell",
+			"command": "npm install",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Validate participant flow",
+			"type": "shell",
+			"command": "node --check participant.js && node --check server.js && node --check database.js && node --check livestream-platform.js && node --check viewer.js && node --check browse.js && node --check stream.js && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Final participant validation",
+			"type": "shell",
+			"command": "node --check participant.js && node --check server.js && node --check database.js && node --check livestream-platform.js && node --check script.js && node --check viewer.js && node --check browse.js && node --check stream.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Confirm participant cleanup",
+			"type": "shell",
+			"command": "git --no-pager diff --check && node --check server.js && node --check livestream-platform.js && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Run final account-removal tests",
+			"type": "shell",
+			"command": "git --no-pager diff --check && node --check participant.js && node --check server.js && node --check database.js && node --check livestream-platform.js && node --check script.js && node --check viewer.js && node --check browse.js && node --check stream.js && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Final account-free validation",
+			"type": "shell",
+			"command": "git --no-pager diff --check && node --check participant.js && node --check server.js && node --check database.js && node --check livestream-platform.js && node --check script.js && node --check viewer.js && node --check browse.js && node --check stream.js && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Show account-free status",
+			"type": "shell",
+			"command": "git --no-pager status --short",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "build"
+		},
+		{
+			"label": "Validate microphone toggle",
+			"type": "shell",
+			"command": "node --check script.js && node --check livestream-platform.js && node --check livestream_platform.html 2>nul || node --check test/live-connection.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate all control buttons",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/control-button-state.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Rerun control button tests",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/control-button-state.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Run completed control tests",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/control-button-state.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Verify unified control buttons",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/control-button-state.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Complete control button validation",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/control-button-state.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate default-off controls",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/control-button-state.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate simple control colors",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/control-button-state.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate host signal flow",
+			"type": "shell",
+			"command": "node --check server.js && node --check script.js && node --check viewer.js && node --check test/live-connection.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Reproduce host-first signaling",
+			"type": "shell",
+			"command": "npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Rerun host-first signaling",
+			"type": "shell",
+			"command": "npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Verify host-first flow again",
+			"type": "shell",
+			"command": "npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Confirm host-first signaling works",
+			"type": "shell",
+			"command": "npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate explicit negotiation flow",
+			"type": "shell",
+			"command": "node --check server.js && node --check script.js && node --check viewer.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate microphone icon",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/control-button-state.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate cohost viewer output",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate live state broadcasts",
+			"type": "shell",
+			"command": "node --check server.js && node --check test/live-connection.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Run four-client stability test",
+			"type": "shell",
+			"command": "node --check test/multi-client.test.js && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Locate four-client timeout",
+			"type": "shell",
+			"command": "node --check test/multi-client.test.js && node test/multi-client.test.js",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Run corrected four-client test",
+			"type": "shell",
+			"command": "node --check test/multi-client.test.js && node test/multi-client.test.js",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Run full stability suite",
+			"type": "shell",
+			"command": "npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate cohost viewer notifications",
+			"type": "shell",
+			"command": "node --check server.js && node --check script.js && node --check viewer.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate cohost track identification",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check server.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate cohost composite output",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Rerun cohost composite tests",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate fixed cohost composite",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Rerun fixed cohost tests",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate automatic live mode",
+			"type": "shell",
+			"command": "node --check script.js && node --check livestream-platform.js && node --check test/auto-live.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Rerun automatic live tests",
+			"type": "shell",
+			"command": "node --check script.js && node --check livestream-platform.js && node --check test/auto-live.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate screen switch roles",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate in-place screen switching",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate viewer screen refresh",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate cohost screen source",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate default broadcaster selection",
+			"type": "shell",
+			"command": "node --check viewer.js && node --check server.js && node --check test/multi-client.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Rerun broadcaster selection tests",
+			"type": "shell",
+			"command": "node --check viewer.js && node --check server.js && node --check test/multi-client.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Confirm broadcaster selection fix",
+			"type": "shell",
+			"command": "git --no-pager diff --check && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Final broadcaster selection validation",
+			"type": "shell",
+			"command": "git --no-pager diff --check && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate separate host identities",
+			"type": "shell",
+			"command": "node --check participant.js && node --check test/participant-identity.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate left cohost screen",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate host cohost preview",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate viewer aspect ratio",
+			"type": "shell",
+			"command": "node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate live track reset",
+			"type": "shell",
+			"command": "node --check script.js && node --check server.js && node --check viewer.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate connection path differences",
+			"type": "shell",
+			"command": "node --check script.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate separate cohost tracks",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Rerun separate cohost track tests",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Complete separate cohost track tests",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate explicit cohost layout",
+			"type": "shell",
+			"command": "node --check script.js && node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate cohost grid layout",
+			"type": "shell",
+			"command": "node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Rerun cohost grid tests",
+			"type": "shell",
+			"command": "node --check viewer.js && node --check test/cohost-viewer-output.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate Traditional Chinese text",
+			"type": "shell",
+			"command": "node --check viewer.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate participant names",
+			"type": "shell",
+			"command": "node --check participant.js && node --check browse.js && node --check navigation.js && node --check viewer.js && node --check livestream-platform.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate navigation cleanup",
+			"type": "shell",
+			"command": "node --check viewer.js && node --check livestream-platform.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate wallet and gift logic",
+			"type": "shell",
+			"command": "node --check database.js && node --check server.js && node --check viewer.js && node --check test/multi-client.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Rerun wallet gift tests",
+			"type": "shell",
+			"command": "node --check database.js && node --check server.js && node --check viewer.js && node --check test/multi-client.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Confirm wallet gift behavior",
+			"type": "shell",
+			"command": "node --check database.js && node --check server.js && node --check viewer.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Validate isolated wallet tests",
+			"type": "shell",
+			"command": "node --check database.js && node --check server.js && node --check viewer.js && node --check test/multi-client.test.js && npm test && git --no-pager diff --check",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		},
+		{
+			"label": "Finalize wallet gift validation",
+			"type": "shell",
+			"command": "git --no-pager diff --check && npm test",
+			"isBackground": false,
+			"problemMatcher": [],
+			"group": "test"
+		}
+	]
+}

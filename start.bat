@@ -8,7 +8,7 @@ echo Checking Node.js installation...
 node --version >nul 2>&1
 if %errorlevel% neq 0 (
     echo ERROR: Node.js is not installed!
-    echo Please install Node.js 14.0.0 or higher
+    echo Please install Node.js 18.0.0 or higher
     echo Download from: https://nodejs.org/
     echo.
     pause

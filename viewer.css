@@ -244,7 +244,7 @@ body {
 .stream-video {
     position: relative;
     width: 100%;
-    aspect-ratio: 16/9;
+    aspect-ratio: auto;
     background: #000;
     border-radius: 15px;
     overflow: visible !important; /* 重要：允許邊框特效顯示在容器外 */
@@ -255,9 +255,48 @@ body {
     position: relative; /* 確保視頻可以使用 z-index */
     width: 100%;
     height: 100%;
-    object-fit: cover;
+    object-fit: contain;
     border-radius: 15px; /* 確保視頻邊角圓滑 */
     display: block; /* 避免底部空隙 */
+}
+
+#remoteVideo {
+    width: 100%;
+    height: auto;
+    object-fit: contain;
+    background: #000;
+}
+
+.stream-video:not(.cohost-view) #pipVideo {
+    position: absolute;
+    right: 16px;
+    bottom: 16px;
+    z-index: 4;
+    width: 24%;
+    height: auto;
+    max-height: 36%;
+    border: 2px solid rgba(255, 255, 255, 0.85);
+    border-radius: 10px;
+    background: #000;
+}
+
+.stream-video.cohost-view {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 4px;
+    aspect-ratio: 16 / 9;
+}
+
+.stream-video.cohost-view #remoteVideo,
+.stream-video.cohost-view #pipVideo,
+.stream-video.cohost-view .additional-stream-video {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+}
+
+.stream-video.cohost-view .additional-stream-videos {
+    display: contents;
 }
 
 #videoPlaceholder {

@@ -3,26 +3,11 @@ const http = require('http');
 const https = require('https');
 const fs = require('fs');
 const express = require('express');
-const session = require('express-session');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const Database = require('./database');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
-const crypto = require('crypto');
-
 const isProduction = process.env.NODE_ENV === 'production';
-const configuredSessionSecret = (process.env.SESSION_SECRET || '').trim();
-const sessionSecret = configuredSessionSecret || (
-    isProduction ? '' : crypto.randomBytes(32).toString('hex')
-);
-
-if (!sessionSecret) {
-    throw new Error('SESSION_SECRET must be set when NODE_ENV=production');
-}
-
-if (!configuredSessionSecret && !isProduction) {
-    console.warn('⚠️ SESSION_SECRET 未設定；本次開發啟動使用臨時隨機密鑰');
-}
 
 // 全局工具函數：安全的JSON發送
 function sendJSON(wss, obj) {
@@ -155,20 +140,6 @@ app.use(express.static(path.join(__dirname)));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
-// 設置 session 中間件
-app.use(session({
-    secret: sessionSecret,
-    resave: false,
-    saveUninitialized: false,
-    cookie: {
-        secure: isProduction,
-        httpOnly: true,
-        maxAge: 24 * 60 * 60 * 1000 // 24 小時
-    }
-}));
-
-// 當前活躍用戶 (用於防止衝突)
-const activeUsers = new Map(); // userId -> { sessionId, socketId, lastActivity }
 // 聊天管控資料結構
 const mutedViewers = new Set(); // viewerId
 const kickedViewers = new Set(); // viewerId
@@ -196,6 +167,8 @@ let activeBroadcasters = new Map(); // broadcasterId -> { ws, userInfo, startTim
 let allViewers = new Map(); // viewerId -> { ws, streamerId, userInfo }
 let chatUsers = new Map(); // WebSocket -> { role, username, timestamp }
 let activeConnections = new Map(); // connectionId -> { type, userId, streamerId, ws }
+const broadcasterReconnectTimers = new Map();
+const BROADCASTER_RECONNECT_GRACE_MS = 30000;
 
 // 每個主播的音樂流狀態管理
 let musicStreamStates = new Map(); // broadcasterId -> musicStreamState
@@ -234,26 +207,32 @@ function setupWebSocketHandlers() {
             try {
                 switch (message.type) {
                     case 'broadcaster_join':
-                        handleBroadcasterJoin(wss, message);
-                        clientType = 'broadcaster';
-                        sendJSON(wss, { type: 'ack', event: 'broadcaster_join', ok: true });
+                        if (handleBroadcasterJoin(wss, message)) {
+                            clientType = wss._connectionRole === 'broadcaster' ? 'broadcaster' : null;
+                            clientId = wss.broadcasterId;
+                            sendJSON(wss, { type: 'ack', event: 'broadcaster_join', ok: true });
+                        }
                         break;
                         
                     case 'viewer_join':
-                        handleViewerJoin(wss, message);
-                        clientType = 'viewer';
-                        clientId = message.viewerId;
-                        sendJSON(wss, { type: 'ack', event: 'viewer_join', ok: true, viewerId: message.viewerId });
+                        if (handleViewerJoin(wss, message)) {
+                            clientType = 'viewer';
+                            clientId = wss.viewerId;
+                            sendJSON(wss, { type: 'ack', event: 'viewer_join', ok: true, viewerId: wss.viewerId });
+                        }
                         break;
                         
-                case 'stream_start':
-                    handleStreamStart(message);
-                    sendJSON(wss, { type: 'ack', event: 'stream_start', ok: true });
+                    case 'stream_start':
+                        if (!handleStreamStart(wss, message)) {
+                            sendJSON(wss, { type: 'ack', event: 'stream_start', ok: false });
+                            break;
+                        }
+                        sendJSON(wss, { type: 'ack', event: 'stream_start', ok: true });
                     
                     // 🚨 [CRITICAL FIX] 確保 online_viewers 消息發送到正確的連接
                     if (message.requestViewers) {
                         // 獲取當前主播的觀眾列表
-                        const broadcasterId = message.broadcasterId || wss.broadcasterId;
+                        const broadcasterId = wss.broadcasterId;
                         const broadcaster = activeBroadcasters.get(broadcasterId);
                         const viewerList = broadcaster ? Array.from(broadcaster.viewers.keys()) : [];
                         
@@ -271,21 +250,30 @@ function setupWebSocketHandlers() {
                         sendJSON(wss, onlineViewersMessage);
                         console.log(`✅ [DIRECT] online_viewers 消息已直接發送:`, onlineViewersMessage);
                     }
-                    break;                                    case 'stream_end':
-                        handleStreamEnd(message);
+                        break;
+
+                    case 'stream_end':
+                        if (!handleStreamEnd(wss, message)) {
+                            sendJSON(wss, { type: 'ack', event: 'stream_end', ok: false });
+                            break;
+                        }
                         sendJSON(wss, { type: 'ack', event: 'stream_end', ok: true });
                         break;
                         
                     case 'offer':
-                        handleOffer(message);
+                        handleOffer(wss, message);
                         break;
                         
                     case 'answer':
-                        handleAnswer(message);
+                        handleAnswer(wss, message);
                         break;
                         
                     case 'ice_candidate':
-                        handleIceCandidate(message);
+                        handleIceCandidate(wss, message);
+                        break;
+
+                    case 'stream_track_reset':
+                        handleStreamTrackReset(wss, message);
                         break;
 
                     case 'cohost_invite':
@@ -293,6 +281,7 @@ function setupWebSocketHandlers() {
                     case 'cohost_offer':
                     case 'cohost_answer':
                     case 'cohost_ice':
+                    case 'cohost_restart_request':
                     case 'cohost_end':
                         handleCohostRelay(wss, message);
                         break;
@@ -325,6 +314,14 @@ function setupWebSocketHandlers() {
                     case 'gift':
                         handleGiftMessage(wss, message);
                         break;
+
+                    case 'wallet_topup':
+                        await handleWalletTopUp(wss, message);
+                        break;
+
+                    case 'wallet_get':
+                        await handleWalletGet(wss, message);
+                        break;
                         
                     case 'heartbeat':
                         sendJSON(wss, { type: 'heartbeat_ack', timestamp: new Date().toISOString() });
@@ -335,11 +332,11 @@ function setupWebSocketHandlers() {
                         break;
                         
                     case 'music_stream_change':
-                        handleMusicStreamChange(message);
+                        handleMusicStreamChange(wss, message);
                         break;
                         
                     case 'tab_audio_change':
-                        handleTabAudioChange(message);
+                        handleTabAudioChange(wss, message);
                         break;
                         
                     case 'request_tab_audio_state':
@@ -351,18 +348,27 @@ function setupWebSocketHandlers() {
                         break;
                     
                     case 'title_update':
-                        handleTitleUpdate(message);
-                        sendJSON(wss, { type: 'ack', event: 'title_update', ok: true });
+                        sendJSON(wss, {
+                            type: 'ack',
+                            event: 'title_update',
+                            ok: handleTitleUpdate(wss, message)
+                        });
                         break;
                     
                     case 'broadcaster_info':
-                        handleBroadcasterInfo(wss, message);
-                        sendJSON(wss, { type: 'ack', event: 'broadcaster_info', ok: true });
+                        sendJSON(wss, {
+                            type: 'ack',
+                            event: 'broadcaster_info',
+                            ok: handleBroadcasterInfo(wss, message)
+                        });
                         break;
                         
                     case 'effect_update':
-                        handleEffectUpdate(message);
-                        sendJSON(wss, { type: 'ack', event: 'effect_update', ok: true });
+                        sendJSON(wss, {
+                            type: 'ack',
+                            event: 'effect_update',
+                            ok: handleEffectUpdate(wss, message)
+                        });
                         break;
                         
                     default:
@@ -371,6 +377,18 @@ function setupWebSocketHandlers() {
                 
             } catch (error) {
                 console.error('處理訊息時發生錯誤:', error);
+                const recoverableAudioRequest = [
+                    'request_music_stream_state',
+                    'request_tab_audio_state',
+                    'request_audio_stream_status'
+                ].includes(message.type);
+                sendJSON(wss, {
+                    type: 'error',
+                    error: 'message_processing_failed',
+                    event: message.type,
+                    recoverable: recoverableAudioRequest,
+                    message: recoverableAudioRequest ? '音訊狀態暫時無法取得' : '訊息處理失敗'
+                });
             }
         });
         
@@ -378,9 +396,9 @@ function setupWebSocketHandlers() {
             console.log('WebSocket 連接關閉');
             
             if (clientType === 'broadcaster') {
-                handleBroadcasterDisconnect(clientId);
+                handleBroadcasterDisconnect(clientId, wss);
             } else if (clientType === 'viewer' && clientId) {
-                handleViewerDisconnect(clientId);
+                handleViewerDisconnect(clientId, wss);
             }
         });
         
@@ -404,45 +422,95 @@ function handleBroadcasterJoin(wss, message) {
     console.log('🔍 [DEBUG] 最終使用的 userInfo:', userInfo);
     
     // 使用用戶ID作為主播ID，如果沒有則使用時間戳
-    let broadcasterId = message.broadcasterId;
+    let broadcasterId = message.broadcasterId ? String(message.broadcasterId).trim() : '';
     
     // 處理broadcasterId
     if (!broadcasterId) {
         // 如果沒有broadcasterId，使用用戶ID或生成一個
-        if (userInfo && userInfo.id) {
-            broadcasterId = userInfo.id.toString();
+        if (userInfo && userInfo.id !== undefined && userInfo.id !== null) {
+            broadcasterId = String(userInfo.id);
         } else {
             broadcasterId = Date.now().toString();
         }
     }
+
+    const existingBroadcaster = activeBroadcasters.get(broadcasterId);
+    const reconnectTimer = broadcasterReconnectTimers.get(broadcasterId);
+    if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        broadcasterReconnectTimers.delete(broadcasterId);
+    }
+    const isStreamConnection = message.connectionRole === 'stream' ||
+        !existingBroadcaster ||
+        !existingBroadcaster.ws ||
+        existingBroadcaster.ws.readyState !== WebSocket.OPEN;
+    wss.broadcasterId = broadcasterId;
+
+    if (existingBroadcaster && existingBroadcaster.ws !== wss &&
+        existingBroadcaster.ws && existingBroadcaster.ws.readyState === WebSocket.OPEN &&
+        !isStreamConnection) {
+        console.log('忽略主播輔助連線註冊，保留主要串流 WebSocket:', broadcasterId);
+        wss._connectionRole = 'broadcaster_aux';
+        sendJSON(wss, {
+            type: 'broadcaster_joined',
+            message: '主播已成功加入直播間',
+            broadcasterId: broadcasterId,
+            totalBroadcasters: activeBroadcasters.size
+        });
+        return true;
+    }
+
+    wss._connectionRole = 'broadcaster';
+
+    const viewers = existingBroadcaster ? existingBroadcaster.viewers : new Map();
     
     // 添加到多主播管理系統
     activeBroadcasters.set(broadcasterId, {
         ws: wss,
-        userInfo: userInfo,
-        startTime: new Date(),
-        isStreaming: false,
-        streamTitle: '',
-        viewers: new Map(), // 該主播的觀眾列表
-        viewerCount: 0,
-        currentEffect: 'clear'
+        userInfo: isStreamConnection || !existingBroadcaster ? userInfo : existingBroadcaster.userInfo,
+        startTime: existingBroadcaster ? existingBroadcaster.startTime : new Date(),
+        isStreaming: existingBroadcaster ? existingBroadcaster.isStreaming : false,
+        streamTitle: existingBroadcaster ? existingBroadcaster.streamTitle : '',
+        viewers: viewers,
+        viewerCount: viewers.size,
+        currentEffect: existingBroadcaster ? existingBroadcaster.currentEffect : 'clear'
     });
+    const broadcaster = activeBroadcasters.get(broadcasterId);
+    for (const [viewerId, viewerData] of allViewers.entries()) {
+        if (viewerData.streamerId === broadcasterId &&
+            viewerData.ws.readyState === WebSocket.OPEN) {
+            broadcaster.viewers.set(viewerId, viewerData.ws);
+        }
+    }
+    broadcaster.viewerCount = broadcaster.viewers.size;
     
     // 初始化該主播的音樂流狀態
-    musicStreamStates.set(broadcasterId, {
-        isPlaying: false,
-        currentVideoId: null,
-        volume: 100,
-        isMuted: false,
-        broadcasterId: broadcasterId
-    });
+    if (!musicStreamStates.has(broadcasterId)) {
+        musicStreamStates.set(broadcasterId, {
+            isPlaying: false,
+            currentVideoId: null,
+            volume: 100,
+            isMuted: false,
+            broadcasterId: broadcasterId
+        });
+    }
     
     // 初始化該主播的分頁音訊狀態
-    tabAudioStates.set(broadcasterId, {
-        enabled: false,
-        audioType: 'tab',
-        broadcasterId: broadcasterId
-    });
+    if (!tabAudioStates.has(broadcasterId)) {
+        tabAudioStates.set(broadcasterId, {
+            enabled: false,
+            audioType: 'tab',
+            broadcasterId: broadcasterId
+        });
+    }
+
+    for (const [connectionId, connection] of activeConnections.entries()) {
+        if (connection.type === 'broadcaster' &&
+            connection.userId === broadcasterId &&
+            connection.ws !== wss) {
+            activeConnections.delete(connectionId);
+        }
+    }
     
     // 添加到活躍連接列表
     const connectionId = `broadcaster_${broadcasterId}_${Date.now()}`;
@@ -473,42 +541,74 @@ function handleBroadcasterJoin(wss, message) {
         message: `主播 ${userInfo.displayName} 已上線`
     }, broadcasterId); // 排除自己
     
-    // 設置WebSocket的broadcasterId屬性
-    wss.broadcasterId = broadcasterId;
-    
     // 發送確認訊息
-    wss.send(JSON.stringify({
+    sendJSON(wss, {
         type: 'broadcaster_joined',
         message: '主播已成功加入直播間',
         broadcasterId: broadcasterId,
         totalBroadcasters: activeBroadcasters.size
-    }));
+    });
+    return true;
 }
 
 // 處理觀眾加入
 function handleViewerJoin(wss, message) {
-    const viewerId = message.viewerId;
-    const streamerId = message.streamerId || 'default'; // 觀看的主播ID
+    const viewerId = message.viewerId ? String(message.viewerId).trim() : '';
+    let streamerId = message.streamerId ? String(message.streamerId).trim() : 'default';
     let userInfo = message.userInfo || {};
+
+    if (!viewerId) {
+        sendJSON(wss, { type: 'error', error: 'missing_viewer_id' });
+        return false;
+    }
+
+    if (!streamerId || streamerId === 'default') {
+        const defaultBroadcaster = Array.from(activeBroadcasters.entries()).find(([, broadcaster]) =>
+            broadcaster.ws &&
+            broadcaster.ws.readyState === WebSocket.OPEN &&
+            broadcaster.isStreaming
+        ) || Array.from(activeBroadcasters.entries()).find(([, broadcaster]) =>
+            broadcaster.ws && broadcaster.ws.readyState === WebSocket.OPEN
+        );
+        if (defaultBroadcaster) {
+            streamerId = String(defaultBroadcaster[0]);
+        }
+    }
+
+    const existingViewer = allViewers.get(viewerId);
+    const isSameConnection = existingViewer && existingViewer.ws === wss;
+    if (existingViewer && (!isSameConnection || existingViewer.streamerId !== streamerId)) {
+        removeViewerConnection(viewerId, existingViewer);
+        if (!isSameConnection && existingViewer.ws.readyState === WebSocket.OPEN) {
+            existingViewer.ws.close(4000, 'viewer_reconnected');
+        }
+    } else if (existingViewer) {
+        userInfo = existingViewer.userInfo;
+    }
     
     // 檢查是否為登入用戶
     if (userInfo.isLoggedIn && userInfo.displayName) {
         console.log('登入用戶加入:', viewerId, '用戶名:', userInfo.displayName, '觀看主播:', streamerId);
     } else {
         // 分配Ghost用戶名
-        const ghostName = ghostManager.assignGhostName();
-        userInfo = {
-            displayName: ghostName,
-            avatarUrl: null,
-            isGuest: true
-        };
-        console.log('訪客加入:', viewerId, '分配Ghost名稱:', ghostName, '觀看主播:', streamerId);
-        
-        // 將Ghost名稱關聯到viewerId
-        wss.ghostName = ghostName;
+        if (!isSameConnection || !wss.ghostName) {
+            const ghostName = ghostManager.assignGhostName();
+            userInfo = {
+                displayName: ghostName,
+                avatarUrl: null,
+                isGuest: true
+            };
+            console.log('訪客加入:', viewerId, '分配Ghost名稱:', ghostName, '觀看主播:', streamerId);
+
+            // 將Ghost名稱關聯到viewerId
+            wss.ghostName = ghostName;
+        }
     }
     
     // 添加到全局觀眾列表
+    wss._connectionRole = 'viewer';
+    wss.viewerId = viewerId;
+    wss.streamerId = streamerId;
     allViewers.set(viewerId, {
         ws: wss,
         streamerId: streamerId,
@@ -516,6 +616,11 @@ function handleViewerJoin(wss, message) {
     });
     
     // 添加到活躍連接列表
+    for (const [connectionId, connection] of activeConnections.entries()) {
+        if (connection.type === 'viewer' && connection.userId === viewerId && connection.ws === wss) {
+            activeConnections.delete(connectionId);
+        }
+    }
     const connectionId = `viewer_${viewerId}_${Date.now()}`;
     activeConnections.set(connectionId, {
         type: 'viewer',
@@ -529,7 +634,7 @@ function handleViewerJoin(wss, message) {
     if (targetBroadcaster) {
         // 將觀眾添加到該主播的觀眾列表
         targetBroadcaster.viewers.set(viewerId, wss);
-        targetBroadcaster.viewerCount++;
+        targetBroadcaster.viewerCount = targetBroadcaster.viewers.size;
         activeBroadcasters.set(streamerId, targetBroadcaster);
         
         console.log(`觀眾 ${viewerId} 已加入主播 ${streamerId} 的直播間`);
@@ -544,6 +649,17 @@ function handleViewerJoin(wss, message) {
             streamerId: streamerId,
             streamerName: targetBroadcaster.userInfo.displayName
         }));
+
+        if (targetBroadcaster.cohostBroadcasterId) {
+            const cohost = activeBroadcasters.get(targetBroadcaster.cohostBroadcasterId);
+            wss.send(JSON.stringify({
+                type: 'cohost_started',
+                broadcasterId: streamerId,
+                cohostBroadcasterId: targetBroadcaster.cohostBroadcasterId,
+                cohostName: cohost?.userInfo?.displayName || '另一位主播',
+                initialSync: true
+            }));
+        }
         
         // 如果該主播正在直播，發送直播開始訊息
         if (targetBroadcaster.isStreaming) {
@@ -557,11 +673,12 @@ function handleViewerJoin(wss, message) {
             }));
         
         // 通知主播有新觀眾需要連接
-            if (targetBroadcaster.ws.readyState === WebSocket.OPEN) {
+            if (targetBroadcaster.ws && targetBroadcaster.ws.readyState === WebSocket.OPEN) {
             console.log('通知主播有新觀眾需要連接:', viewerId);
                 targetBroadcaster.ws.send(JSON.stringify({
-                type: 'viewer_join',
-                viewerId: viewerId
+                type: 'negotiation_required',
+                viewerId: viewerId,
+                streamerId
             }));
         }
     } else {
@@ -569,6 +686,7 @@ function handleViewerJoin(wss, message) {
             wss.send(JSON.stringify({
                 type: 'broadcaster_info',
                 broadcasterInfo: targetBroadcaster.userInfo,
+                broadcasterId: streamerId,
                 message: '等待主播開始直播'
             }));
         }
@@ -607,22 +725,34 @@ function handleViewerJoin(wss, message) {
     // 更新全局觀眾數量
     totalViewerCount = allViewers.size;
     updateAllViewerCounts();
+    return true;
 }
 
 // 處理直播開始
-function handleStreamStart(message) {
-    const broadcasterId = message.broadcasterId;
+function handleStreamStart(ws, message) {
+    const broadcasterId = ws.broadcasterId;
+    if (ws._connectionRole !== 'broadcaster' ||
+        !broadcasterId ||
+        (message.broadcasterId && String(message.broadcasterId) !== String(broadcasterId))) {
+        console.warn('[stream_start] 拒絕非主播主連線或身份不符的請求');
+        return false;
+    }
     console.log('直播開始，主播ID:', broadcasterId);
     
     const broadcaster = activeBroadcasters.get(broadcasterId);
-    if (!broadcaster) {
+    if (!broadcaster || broadcaster.ws !== ws) {
         console.error('找不到主播:', broadcasterId);
-        return;
+        return false;
+    }
+
+    const streamTitle = message.title || '直播中';
+    if (broadcaster.isStreaming && broadcaster.streamTitle === streamTitle) {
+        return true;
     }
     
     // 更新該主播的直播狀態
     broadcaster.isStreaming = true;
-    broadcaster.streamTitle = message.title || '直播中';
+    broadcaster.streamTitle = streamTitle;
     broadcaster.startTime = new Date();
     activeBroadcasters.set(broadcasterId, broadcaster);
     
@@ -636,23 +766,47 @@ function handleStreamStart(message) {
                 title: broadcaster.streamTitle,
         message: '直播即將開始',
                 status: 'starting',
-                broadcasterId: broadcasterId,
+                broadcasterId: String(broadcasterId),
                 broadcasterName: broadcaster.userInfo.displayName
             }));
         }
     });
+
+    if (broadcaster.ws && broadcaster.ws.readyState === WebSocket.OPEN) {
+        broadcaster.viewers.forEach((viewerWs, viewerId) => {
+            if (viewerWs.readyState === WebSocket.OPEN) {
+                sendJSON(broadcaster.ws, {
+                    type: 'negotiation_required',
+                    viewerId,
+                    streamerId: broadcasterId,
+                    reconnect: true
+                });
+            }
+        });
+    }
     
     // 廣播新直播開始消息給所有觀眾（用於主播列表更新）
     broadcastToAllViewers({
         type: 'broadcaster_stream_started',
-        broadcasterId: broadcasterId,
+        broadcasterId: String(broadcasterId),
         broadcasterInfo: broadcaster.userInfo,
         title: broadcaster.streamTitle,
         message: `${broadcaster.userInfo.displayName} 開始直播`
     });
+
+    broadcastToAllBroadcasters({
+        type: 'broadcaster_stream_started',
+        broadcasterId: String(broadcasterId),
+        broadcasterInfo: broadcaster.userInfo,
+        title: broadcaster.streamTitle,
+        message: `${broadcaster.userInfo.displayName} 開始直播`
+    }, broadcasterId);
     
     // 1秒後發送直播開始狀態
     setTimeout(() => {
+        if (activeBroadcasters.get(broadcasterId) !== broadcaster || !broadcaster.isStreaming) {
+            return;
+        }
         broadcaster.viewers.forEach((viewerWs, viewerId) => {
             if (viewerWs.readyState === WebSocket.OPEN) {
                 viewerWs.send(JSON.stringify({
@@ -667,17 +821,24 @@ function handleStreamStart(message) {
     }, 1000);
     
     console.log(`🔄 [INFO] 主播 ${broadcasterId} 直播開始處理完成`);
+    return true;
 }
 
 // 處理直播結束
-function handleStreamEnd(message) {
-    const broadcasterId = message.broadcasterId;
+function handleStreamEnd(ws, message) {
+    const broadcasterId = ws.broadcasterId;
+    if (ws._connectionRole !== 'broadcaster' ||
+        !broadcasterId ||
+        (message.broadcasterId && String(message.broadcasterId) !== String(broadcasterId))) {
+        console.warn('[stream_end] 拒絕非主播主連線或身份不符的請求');
+        return false;
+    }
     console.log('直播結束，主播ID:', broadcasterId);
     
     const broadcaster = activeBroadcasters.get(broadcasterId);
-    if (!broadcaster) {
+    if (!broadcaster || broadcaster.ws !== ws) {
         console.error('找不到主播:', broadcasterId);
-        return;
+        return false;
     }
     
     // 更新該主播的直播狀態
@@ -705,22 +866,31 @@ function handleStreamEnd(message) {
         broadcasterInfo: broadcaster.userInfo,
         message: `${broadcaster.userInfo.displayName} 結束直播`
     });
+
+    broadcastToAllBroadcasters({
+        type: 'broadcaster_stream_ended',
+        broadcasterId: broadcasterId,
+        broadcasterInfo: broadcaster.userInfo,
+        message: `${broadcaster.userInfo.displayName} 結束直播`
+    }, broadcasterId);
+    return true;
 }
 
 // 處理直播標題更新
-function handleTitleUpdate(message) {
-    const broadcasterId = message.broadcasterId;
+function handleTitleUpdate(ws, message) {
+    const broadcasterId = ws.broadcasterId;
+    if (ws._connectionRole !== 'broadcaster' ||
+        !broadcasterId ||
+        (message.broadcasterId && String(message.broadcasterId) !== String(broadcasterId))) {
+        console.warn('[title_update] 拒絕非主播主連線或身份不符的請求');
+        return false;
+    }
     console.log('收到標題更新:', message.title, '來自主播:', broadcasterId);
     
-    if (!broadcasterId) {
-        console.error('標題更新缺少broadcasterId');
-        return;
-    }
-    
     const broadcaster = activeBroadcasters.get(broadcasterId);
-    if (!broadcaster) {
+    if (!broadcaster || broadcaster.ws !== ws) {
         console.error('找不到主播:', broadcasterId);
-        return;
+        return false;
     }
     
     // 更新該主播的直播標題
@@ -736,22 +906,24 @@ function handleTitleUpdate(message) {
     });
     
     console.log(`已廣播標題更新給主播 ${broadcasterId} 的 ${broadcaster.viewers.size} 個觀眾`);
+    return true;
 }
 
 // 處理主播資訊更新（例如顯示名稱等）
 function handleBroadcasterInfo(wss, message) {
     try {
-        // 取得主播ID：優先使用訊息中的，否則使用該連線上的
-        const broadcasterId = message.broadcasterId || wss.broadcasterId;
-        if (!broadcasterId) {
-            console.warn('[broadcaster_info] 缺少 broadcasterId，已忽略');
-            return;
+        const broadcasterId = wss.broadcasterId;
+        if (wss._connectionRole !== 'broadcaster' ||
+            !broadcasterId ||
+            (message.broadcasterId && String(message.broadcasterId) !== String(broadcasterId))) {
+            console.warn('[broadcaster_info] 拒絕非主播主連線或身份不符的請求');
+            return false;
         }
 
         const broadcaster = activeBroadcasters.get(broadcasterId);
-        if (!broadcaster) {
+        if (!broadcaster || broadcaster.ws !== wss) {
             console.warn('[broadcaster_info] 找不到主播記錄:', broadcasterId);
-            return;
+            return false;
         }
 
         // 更新服務端保存的主播資訊（若提供）
@@ -775,25 +947,28 @@ function handleBroadcasterInfo(wss, message) {
         // 僅發送給該主播的觀眾
         broadcastToBroadcasterViewers(broadcasterId, payload);
         console.log(`[broadcaster_info] 已廣播給主播 ${broadcasterId} 的觀眾，名稱:`, payload.broadcaster);
+        return true;
     } catch (err) {
         console.error('處理 broadcaster_info 錯誤:', err);
+        return false;
     }
 }
 
 // 處理特效更新
-function handleEffectUpdate(message) {
-    const broadcasterId = message.broadcasterId;
+function handleEffectUpdate(ws, message) {
+    const broadcasterId = ws.broadcasterId;
+    if (ws._connectionRole !== 'broadcaster' ||
+        !broadcasterId ||
+        (message.broadcasterId && String(message.broadcasterId) !== String(broadcasterId))) {
+        console.warn('[effect_update] 拒絕非主播主連線或身份不符的請求');
+        return false;
+    }
     console.log('🎨 [特效] 收到主播特效更新:', message.effect, '來自主播:', broadcasterId);
     
-    if (!broadcasterId) {
-        console.error('特效更新缺少broadcasterId');
-        return;
-    }
-    
     const broadcaster = activeBroadcasters.get(broadcasterId);
-    if (!broadcaster) {
+    if (!broadcaster || broadcaster.ws !== ws) {
         console.error('找不到主播:', broadcasterId);
-        return;
+        return false;
     }
     
     // 記錄主播當前特效，供新觀眾同步
@@ -809,147 +984,178 @@ function handleEffectUpdate(message) {
     });
     
     console.log(`🎨 [特效] 已廣播特效 "${message.effect}" 給主播 ${broadcasterId} 的 ${broadcaster.viewers.size} 個觀眾`);
+    return true;
 }
 
 // 處理 WebRTC Offer
-function handleOffer(message) {
-    console.log('📡 處理 Offer from broadcaster to viewer:', message.viewerId);
-    console.log('   主播ID:', message.broadcasterId);
-    
-    const broadcaster = activeBroadcasters.get(message.broadcasterId);
-    if (!broadcaster) {
-        console.log('❌ 找不到主播:', message.broadcasterId);
+function handleOffer(ws, message) {
+    const broadcasterId = ws.broadcasterId;
+    const viewerId = String(message.viewerId || '');
+    if (ws._connectionRole !== 'broadcaster' ||
+        !broadcasterId ||
+        !viewerId ||
+        !message.offer ||
+        !message.connectionId ||
+        (message.broadcasterId && String(message.broadcasterId) !== String(broadcasterId))) {
+        console.warn('[offer] 拒絕無效或未綁定主播的訊號');
         return;
     }
-    
-    // 檢查觀眾是否在該主播的觀眾列表中
-    if (message.viewerId && broadcaster.viewers.has(message.viewerId)) {
-        const viewerWs = broadcaster.viewers.get(message.viewerId);
-        console.log('   觀眾 WebSocket 狀態:', viewerWs.readyState);
-        
-        if (viewerWs.readyState === WebSocket.OPEN) {
-            const offerData = {
-                type: 'offer',
-                offer: message.offer,
-                broadcasterId: message.broadcasterId
-            };
-            viewerWs.send(JSON.stringify(offerData));
-            console.log('✅ Offer 已轉發給觀眾:', message.viewerId);
-        } else {
-            console.log('❌ 觀眾 WebSocket 未開啟，無法轉發 Offer');
-        }
-    } else {
-        console.log('❌ 找不到觀眾或觀眾ID無效:', message.viewerId);
-        console.log('   該主播的觀眾列表:', Array.from(broadcaster.viewers.keys()));
+
+    const broadcaster = activeBroadcasters.get(broadcasterId);
+    const viewerData = allViewers.get(viewerId);
+    const viewerWs = broadcaster && broadcaster.viewers.get(viewerId);
+    if (!broadcaster || !broadcaster.isStreaming || broadcaster.ws !== ws ||
+        !viewerData || viewerData.streamerId !== broadcasterId ||
+        !viewerWs || viewerWs !== viewerData.ws ||
+        viewerWs.readyState !== WebSocket.OPEN) {
+        console.warn('[offer] 無法驗證主播與觀眾配對:', broadcasterId, viewerId);
+        return;
     }
+
+    viewerData.connectionId = message.connectionId;
+    sendJSON(viewerWs, {
+        type: 'offer',
+        offer: message.offer,
+        videoTrackRoles: message.videoTrackRoles,
+        broadcasterId,
+        connectionId: message.connectionId
+    });
+    console.log('✅ Offer 已轉發給觀眾:', viewerId);
 }
 
 // 處理 WebRTC Answer
-function handleAnswer(message) {
-    console.log('📡 處理 Answer from viewer:', message.viewerId);
-    
-    // 找到觀眾對應的主播
-    const viewerData = allViewers.get(message.viewerId);
-    if (!viewerData) {
-        console.log('❌ 找不到觀眾:', message.viewerId);
+function handleAnswer(ws, message) {
+    const viewerId = String(message.viewerId || '');
+    const viewerData = allViewers.get(viewerId);
+    if (ws._connectionRole !== 'viewer' ||
+        !viewerId ||
+        ws.viewerId !== viewerId ||
+        !viewerData ||
+        viewerData.ws !== ws ||
+        !message.answer ||
+        !message.connectionId ||
+        viewerData.connectionId !== message.connectionId) {
+        console.warn('[answer] 拒絕無效、過期或未綁定觀眾的訊號');
         return;
     }
-    
+
     const broadcaster = activeBroadcasters.get(viewerData.streamerId);
-    if (!broadcaster) {
-        console.log('❌ 找不到主播:', viewerData.streamerId);
+    if (!broadcaster || !broadcaster.isStreaming ||
+        !broadcaster.ws || broadcaster.ws.readyState !== WebSocket.OPEN) {
+        console.warn('[answer] 找不到有效主播:', viewerData.streamerId);
         return;
     }
-    
-    console.log('   主播 WebSocket 狀態:', broadcaster.ws ? broadcaster.ws.readyState : 'N/A');
-    
-    // 將 Answer 轉發給主播
-    if (broadcaster.ws && broadcaster.ws.readyState === WebSocket.OPEN) {
-        const answerData = {
-            type: 'answer',
-            answer: message.answer,
-            viewerId: message.viewerId
-        };
-        broadcaster.ws.send(JSON.stringify(answerData));
-        console.log('✅ Answer 已轉發給主播');
-    } else {
-        console.log('❌ 主播 WebSocket 未開啟');
-    }
+
+    sendJSON(broadcaster.ws, {
+        type: 'answer',
+        answer: message.answer,
+        viewerId,
+        connectionId: message.connectionId
+    });
+    console.log('✅ Answer 已轉發給主播:', viewerData.streamerId);
 }
 
 // 處理 ICE 候選
-function handleIceCandidate(message) {
-    console.log('🧊 處理 ICE 候選:', message.broadcasterId ? 'from broadcaster' : 'from viewer');
-    
-    if (message.broadcasterId) {
-        // 來自主播的 ICE 候選，轉發給特定觀眾
-        console.log('   轉發給觀眾:', message.viewerId);
-        
-        const broadcaster = activeBroadcasters.get(message.broadcasterId);
-        if (!broadcaster) {
-            console.log('❌ 找不到主播:', message.broadcasterId);
-            return;
-        }
-        
-        if (message.viewerId && broadcaster.viewers.has(message.viewerId)) {
-            const viewerWs = broadcaster.viewers.get(message.viewerId);
-            console.log('   觀眾 WebSocket 狀態:', viewerWs.readyState);
-            
-            if (viewerWs.readyState === WebSocket.OPEN) {
-                const candidateData = {
-                    type: 'ice_candidate',
-                    candidate: message.candidate,
-                    broadcasterId: message.broadcasterId
-                };
-                viewerWs.send(JSON.stringify(candidateData));
-                console.log('✅ ICE candidate 已轉發給觀眾');
-            } else {
-                console.log('❌ 觀眾 WebSocket 未開啟');
-            }
-        } else {
-            console.log('❌ 找不到觀眾');
-        }
-    } else if (message.viewerId) {
-        // 來自觀眾的 ICE 候選，轉發給主播
-        console.log('   轉發給主播，觀眾ID:', message.viewerId);
-        
-        const viewerData = allViewers.get(message.viewerId);
-        if (!viewerData) {
-            console.log('❌ 找不到觀眾:', message.viewerId);
-            return;
-        }
-        
-        const broadcaster = activeBroadcasters.get(viewerData.streamerId);
-        if (!broadcaster) {
-            console.log('❌ 找不到主播:', viewerData.streamerId);
-            return;
-        }
-        
-        console.log('   主播 WebSocket 狀態:', broadcaster.ws ? broadcaster.ws.readyState : 'N/A');
-        
-        if (broadcaster.ws && broadcaster.ws.readyState === WebSocket.OPEN) {
-            const candidateData = {
-                type: 'ice_candidate',
-                candidate: message.candidate,
-                viewerId: message.viewerId
-            };
-            broadcaster.ws.send(JSON.stringify(candidateData));
-            console.log('✅ ICE candidate 已轉發給主播');
-        } else {
-            console.log('❌ 主播 WebSocket 未開啟');
-        }
+function handleIceCandidate(ws, message) {
+    const connectionId = message.connectionId;
+    if (!message.candidate || !connectionId) {
+        console.warn('[ice_candidate] 拒絕缺少 candidate 或 connectionId 的訊號');
+        return;
     }
+
+    function handleStreamTrackReset(ws, message) {
+        const broadcasterId = ws.broadcasterId;
+        const viewerId = String(message.viewerId || '');
+        const viewerData = allViewers.get(viewerId);
+        const broadcaster = activeBroadcasters.get(broadcasterId);
+
+        if (ws._connectionRole !== 'broadcaster' ||
+            !broadcasterId ||
+            !viewerId ||
+            !broadcaster ||
+            broadcaster.ws !== ws ||
+            !viewerData ||
+            viewerData.streamerId !== broadcasterId ||
+            viewerData.ws.readyState !== WebSocket.OPEN) {
+            return;
+        }
+
+        sendJSON(viewerData.ws, {
+            type: 'stream_track_reset',
+            broadcasterId,
+            viewerId
+        });
+    }
+
+    if (ws._connectionRole === 'broadcaster') {
+        const broadcasterId = ws.broadcasterId;
+        const viewerId = String(message.viewerId || '');
+        const broadcaster = activeBroadcasters.get(broadcasterId);
+        const viewerData = allViewers.get(viewerId);
+        const viewerWs = broadcaster && broadcaster.viewers.get(viewerId);
+        if (!broadcaster || !broadcaster.isStreaming || broadcaster.ws !== ws ||
+            !viewerData || viewerData.streamerId !== broadcasterId ||
+            !viewerWs || viewerWs !== viewerData.ws ||
+            viewerWs.readyState !== WebSocket.OPEN ||
+            (viewerData.connectionId && viewerData.connectionId !== connectionId)) {
+            console.warn('[ice_candidate] 拒絕無效或過期的主播候選:', broadcasterId, viewerId);
+            return;
+        }
+
+        if (!viewerData.connectionId) {
+            viewerData.connectionId = connectionId;
+        }
+        sendJSON(viewerWs, {
+            type: 'ice_candidate',
+            candidate: message.candidate,
+            broadcasterId,
+            connectionId
+        });
+        return;
+    }
+
+    const viewerId = String(message.viewerId || '');
+    const viewerData = allViewers.get(viewerId);
+    if (ws._connectionRole !== 'viewer' ||
+        !viewerId ||
+        ws.viewerId !== viewerId ||
+        !viewerData ||
+        viewerData.ws !== ws ||
+        (message.streamerId && String(message.streamerId) !== String(viewerData.streamerId)) ||
+        (viewerData.connectionId && viewerData.connectionId !== connectionId)) {
+        console.warn('[ice_candidate] 拒絕無效或過期的觀眾候選:', viewerId);
+        return;
+    }
+
+    const broadcaster = activeBroadcasters.get(viewerData.streamerId);
+    if (!broadcaster || !broadcaster.isStreaming ||
+        !broadcaster.ws || broadcaster.ws.readyState !== WebSocket.OPEN) {
+        return;
+    }
+    if (!viewerData.connectionId) {
+        viewerData.connectionId = connectionId;
+    }
+    sendJSON(broadcaster.ws, {
+        type: 'ice_candidate',
+        candidate: message.candidate,
+        viewerId,
+        connectionId
+    });
 }
 
 // 處理觀眾請求主播信息
 function handleRequestBroadcasterInfo(ws, message) {
-    console.log('📡 觀眾請求主播信息:', message.viewerId);
-    
-    const viewerData = allViewers.get(message.viewerId);
-    if (!viewerData) {
-        console.log('❌ 找不到觀眾:', message.viewerId);
+    const viewerId = String(message.viewerId || '');
+    const viewerData = allViewers.get(viewerId);
+    if (ws._connectionRole !== 'viewer' ||
+        !viewerId ||
+        ws.viewerId !== viewerId ||
+        !viewerData ||
+        viewerData.ws !== ws) {
+        console.log('❌ 找不到有效觀眾:', message.viewerId);
         return;
     }
+    console.log('📡 觀眾請求主播信息:', viewerId);
     
     const broadcaster = activeBroadcasters.get(viewerData.streamerId);
     if (broadcaster && broadcaster.userInfo) {
@@ -961,8 +1167,8 @@ function handleRequestBroadcasterInfo(ws, message) {
             broadcasterId: viewerData.streamerId
         };
         
-        ws.send(JSON.stringify(broadcasterInfoMessage));
-        console.log('✅ 已發送主播信息給觀眾:', message.viewerId);
+        sendJSON(ws, broadcasterInfoMessage);
+        console.log('✅ 已發送主播信息給觀眾:', viewerId);
         
         // 如果正在直播，也發送直播開始消息
         if (broadcaster.isStreaming) {
@@ -973,48 +1179,58 @@ function handleRequestBroadcasterInfo(ws, message) {
                 broadcasterId: viewerData.streamerId
             };
             
-            ws.send(JSON.stringify(streamStartMessage));
-            console.log('✅ 已發送直播開始消息給觀眾:', message.viewerId);
+            sendJSON(ws, streamStartMessage);
+            console.log('✅ 已發送直播開始消息給觀眾:', viewerId);
         }
     } else {
         console.log('❌ 沒有主播信息可發送');
-        ws.send(JSON.stringify({
+        sendJSON(ws, {
             type: 'broadcaster_info',
             broadcasterInfo: null,
+            broadcasterId: viewerData.streamerId,
             message: '等待主播加入'
-        }));
+        });
     }
 }
 
 // 處理觀眾請求 WebRTC 連接
 function handleRequestWebRTCConnection(ws, message) {
-    console.log('📡 觀眾請求 WebRTC 連接:', message.viewerId);
-    
-    const viewerData = allViewers.get(message.viewerId);
-    if (!viewerData) {
+    const viewerId = String(message.viewerId || '');
+    const viewerData = allViewers.get(viewerId);
+    if (ws._connectionRole !== 'viewer' ||
+        !viewerId ||
+        ws.viewerId !== viewerId ||
+        !viewerData ||
+        viewerData.ws !== ws) {
         console.log('❌ 找不到觀眾:', message.viewerId);
-        ws.send(JSON.stringify({
+        sendJSON(ws, {
             type: 'error',
+            error: 'viewer_not_found',
             message: '觀眾未找到，無法建立視頻連接'
-        }));
+        });
         return;
     }
     
     const broadcaster = activeBroadcasters.get(viewerData.streamerId);
     if (broadcaster && broadcaster.ws && broadcaster.ws.readyState === WebSocket.OPEN) {
+        if (message.restart === true) {
+            viewerData.connectionId = null;
+        }
         // 通知主播有觀眾需要連接
-        broadcaster.ws.send(JSON.stringify({
-            type: 'viewer_join',
-            viewerId: message.viewerId,
-            streamerId: viewerData.streamerId
-        }));
-        console.log('✅ 已通知主播建立與觀眾的連接:', message.viewerId);
+        sendJSON(broadcaster.ws, {
+            type: 'negotiation_required',
+            viewerId,
+            streamerId: viewerData.streamerId,
+            restart: message.restart === true
+        });
+        console.log('✅ 已通知主播建立與觀眾的連接:', viewerId);
     } else {
         console.log('❌ 找不到主播或主播未連接');
-        ws.send(JSON.stringify({
+        sendJSON(ws, {
             type: 'error',
+            error: 'broadcaster_not_connected',
             message: '主播未連接，無法建立視頻連接'
-        }));
+        });
     }
 }
 
@@ -1095,15 +1311,18 @@ function handleChatMessage(ws, message) {
                             viewerWs.send(JSON.stringify(chatMessage));
                         } catch (error) {
                             console.error('發送訊息給觀眾失敗:', error);
-                            broadcaster.viewers.delete(viewerId);
-                            broadcaster.viewerCount--;
+                            const viewerData = allViewers.get(viewerId);
+                            if (viewerData && viewerData.ws === viewerWs) {
+                                removeViewerConnection(viewerId, viewerData);
+                            }
                         }
                     }
                 });
                 
-                // 總是發送給主播（無論訊息是誰發的）
-                if (broadcaster.ws && broadcaster.ws.readyState === WebSocket.OPEN) {
-                    broadcaster.ws.send(JSON.stringify(chatMessage));
+                // 回顯給實際發送端，避免主播連線已更新但 activeBroadcasters 還保留舊 socket。
+                const broadcasterRecipient = role === 'broadcaster' ? ws : broadcaster.ws;
+                if (broadcasterRecipient && broadcasterRecipient.readyState === WebSocket.OPEN) {
+                    broadcasterRecipient.send(JSON.stringify(chatMessage));
                 }
                 
                 console.log('已廣播聊天訊息給主播', broadcasterId, '和其', broadcaster.viewers.size, '個觀眾:', chatMessage.message, '來自:', chatMessage.username);
@@ -1120,7 +1339,14 @@ function handleChatMessage(ws, message) {
 }
 
 // 處理禮物訊息
-function handleGiftMessage(ws, message) {
+const GIFT_COSTS = {
+    heart: 0,
+    rocket: 100,
+    diamond: 500,
+    car: 1000
+};
+
+async function handleGiftMessage(ws, message) {
     const giftType = message.giftType;
     const username = message.username || '匿名用戶';
     const role = message.role || 'viewer';
@@ -1146,14 +1372,43 @@ function handleGiftMessage(ws, message) {
             return;
         }
         
+        const cost = GIFT_COSTS[giftType];
+        if (!Number.isInteger(cost)) {
+            sendJSON(ws, { type: 'gift_ack', ok: false, error: 'unknown_gift' });
+            return;
+        }
+
+        const viewerId = ws.viewerId || message.viewerId;
+        if (role === 'viewer' && viewerId && cost > 0) {
+            const balance = await db.spendWalletBalance(
+                viewerId,
+                cost,
+                broadcasterId,
+                giftType
+            );
+            sendJSON(ws, {
+                type: 'wallet_update',
+                balance,
+                viewerId
+            });
+        }
+
         const giftMessage = {
             type: 'gift',
             giftType: giftType,
+            cost,
             username: username,
             role: role,
             timestamp: new Date().toISOString(),
             broadcasterId: broadcasterId
         };
+
+        sendJSON(ws, {
+            type: 'gift_ack',
+            ok: true,
+            giftType,
+            cost
+        });
         
         // 根據主播ID分發訊息
         if (broadcasterId) {
@@ -1180,7 +1435,46 @@ function handleGiftMessage(ws, message) {
         }
     } catch (error) {
         console.error('處理禮物訊息時發生錯誤:', error);
+        sendJSON(ws, {
+            type: 'gift_ack',
+            ok: false,
+            giftType,
+            cost: GIFT_COSTS[giftType] ?? null,
+            error: error.message === '餘額不足' ? 'insufficient_balance' : 'gift_failed'
+        });
     }
+}
+
+async function handleWalletTopUp(ws, message) {
+    const viewerId = ws.viewerId || message.viewerId;
+    const amount = Number(message.amount);
+    if (!viewerId || !Number.isInteger(amount) || amount <= 0) {
+        sendJSON(ws, { type: 'wallet_ack', ok: false, error: 'invalid_amount' });
+        return;
+    }
+
+    try {
+        await db.addWalletBalance(viewerId, amount);
+        const balance = await db.getWalletBalance(viewerId);
+        sendJSON(ws, {
+            type: 'wallet_update',
+            balance,
+            viewerId
+        });
+        sendJSON(ws, { type: 'wallet_ack', ok: true, amount });
+    } catch (error) {
+        sendJSON(ws, { type: 'wallet_ack', ok: false, error: error.message });
+    }
+}
+
+async function handleWalletGet(ws, message) {
+    const viewerId = ws.viewerId || message.viewerId;
+    if (!viewerId) {
+        sendJSON(ws, { type: 'wallet_update', balance: 0, viewerId: null });
+        return;
+    }
+    const balance = await db.getWalletBalance(viewerId);
+    sendJSON(ws, { type: 'wallet_update', balance, viewerId });
 }
 
 // 專門廣播給ChatSystem用戶
@@ -1188,7 +1482,7 @@ function broadcastToChatUsers(message) {
     const messageStr = JSON.stringify(message);
     let broadcastCount = 0;
     const broadcasterId = message.broadcasterId;
-    
+
     // 如果有broadcasterId，只發送給該主播相關的用戶
     if (broadcasterId) {
         // 發送給該主播的觀眾
@@ -1402,46 +1696,52 @@ async function handleUnifiedChat(payload, senderWs, clientType, clientId){
 }
 
 // 處理主播斷線
-function handleBroadcasterDisconnect(broadcasterId) {
+function handleBroadcasterDisconnect(broadcasterId, ws) {
     console.log('主播斷線:', broadcasterId);
     
     const broadcaster = activeBroadcasters.get(broadcasterId);
+    if (broadcaster && ws && broadcaster.ws !== ws) {
+        return;
+    }
+
     if (broadcaster) {
-        // 獲取主播資訊
         const broadcasterInfo = broadcaster.userInfo || { displayName: '主播' };
-        
-        // 通知該主播的所有觀眾主播已斷線
-        broadcaster.viewers.forEach((viewerWs, viewerId) => {
-            if (viewerWs.readyState === WebSocket.OPEN) {
-                viewerWs.send(JSON.stringify({
-                    type: 'broadcaster_offline',
-                    message: '主播已斷線，直播結束',
-                    broadcasterId: broadcasterId
-                }));
-            }
+        broadcaster.ws = null;
+        broadcaster.isStreaming = false;
+        broadcaster.streamTitle = '';
+
+        broadcaster.viewers.forEach((viewerWs) => {
+            sendJSON(viewerWs, {
+                type: 'broadcaster_offline',
+                message: '主播已斷線，等待重新連接',
+                broadcasterId: broadcasterId
+            });
         });
-        
-        // 通知其他主播有主播離線
+
         broadcastToAllBroadcasters({
             type: 'broadcaster_offline',
             broadcasterId: broadcasterId,
             broadcasterInfo: broadcasterInfo,
             message: `主播 ${broadcasterInfo.displayName} 已離線`
         }, broadcasterId);
-        
-        // 從全局觀眾列表中移除該主播的觀眾
-        broadcaster.viewers.forEach((viewerWs, viewerId) => {
-            allViewers.delete(viewerId);
-        });
-        
-        // 清理主播相關數據
-        activeBroadcasters.delete(broadcasterId);
-        musicStreamStates.delete(broadcasterId);
-        tabAudioStates.delete(broadcasterId);
-        
-        console.log('已從多主播系統移除:', broadcasterId);
+
+        const existingTimer = broadcasterReconnectTimers.get(broadcasterId);
+        if (existingTimer) {
+            clearTimeout(existingTimer);
+        }
+        broadcasterReconnectTimers.set(broadcasterId, setTimeout(() => {
+            broadcasterReconnectTimers.delete(broadcasterId);
+            if (activeBroadcasters.get(broadcasterId) !== broadcaster || broadcaster.ws) {
+                return;
+            }
+
+            activeBroadcasters.delete(broadcasterId);
+            musicStreamStates.delete(broadcasterId);
+            tabAudioStates.delete(broadcasterId);
+            console.log('主播重連逾時，已移除:', broadcasterId);
+        }, BROADCASTER_RECONNECT_GRACE_MS));
     }
-    
+
     // 清理activeConnections中的記錄
     for (const [connectionId, connection] of activeConnections.entries()) {
         if (connection.type === 'broadcaster' && connection.userId === broadcasterId) {
@@ -1455,40 +1755,45 @@ function handleBroadcasterDisconnect(broadcasterId) {
     updateAllViewerCounts();
 }
 
-// 處理觀眾斷線
-function handleViewerDisconnect(viewerId) {
-    console.log('觀眾斷線:', viewerId);
-    
-    const viewerData = allViewers.get(viewerId);
-    if (viewerData) {
-        // 如果是Ghost用戶，釋放Ghost名稱
-        if (viewerData.ws.ghostName) {
-            ghostManager.releaseGhostName(viewerData.ws.ghostName);
-        }
-        
-        // 從對應主播的觀眾列表中移除
-        const broadcaster = activeBroadcasters.get(viewerData.streamerId);
-        if (broadcaster) {
-            broadcaster.viewers.delete(viewerId);
-            broadcaster.viewerCount--;
-            activeBroadcasters.set(viewerData.streamerId, broadcaster);
-            console.log(`已從主播 ${viewerData.streamerId} 的觀眾列表移除 ${viewerId}`);
-        }
-        
-        // 從全局觀眾列表移除
+function removeViewerConnection(viewerId, viewerData) {
+    if (!viewerData) {
+        return;
+    }
+
+    const broadcaster = activeBroadcasters.get(viewerData.streamerId);
+    if (broadcaster && broadcaster.viewers.get(viewerId) === viewerData.ws) {
+        broadcaster.viewers.delete(viewerId);
+        broadcaster.viewerCount = broadcaster.viewers.size;
+    }
+
+    if (viewerData.ws.ghostName) {
+        ghostManager.releaseGhostName(viewerData.ws.ghostName);
+        viewerData.ws.ghostName = null;
+    }
+
+    if (allViewers.get(viewerId) === viewerData) {
         allViewers.delete(viewerId);
-        totalViewerCount--;
     }
-    
-    // 從activeConnections中找到並移除觀眾連接記錄
+
     for (const [connectionId, connection] of activeConnections.entries()) {
-        if (connection.type === 'viewer' && connection.userId === viewerId) {
+        if (connection.type === 'viewer' && connection.userId === viewerId && connection.ws === viewerData.ws) {
             activeConnections.delete(connectionId);
-            console.log('已移除觀眾連接記錄:', connectionId);
-            break;
         }
     }
-    
+}
+
+// 處理觀眾斷線
+function handleViewerDisconnect(viewerId, ws) {
+    console.log('觀眾斷線:', viewerId);
+
+    const viewerData = allViewers.get(viewerId);
+    if (!viewerData || (ws && viewerData.ws !== ws)) {
+        return;
+    }
+
+    removeViewerConnection(viewerId, viewerData);
+    totalViewerCount = allViewers.size;
+
     // 更新所有觀眾數量
     updateAllViewerCounts();
 }
@@ -1501,9 +1806,8 @@ function broadcastToAllViewers(message) {
                 viewerData.ws.send(JSON.stringify(message));
             } catch (error) {
                 console.error('發送訊息給觀眾失敗:', error);
-                // 移除斷線的觀眾
-                allViewers.delete(viewerId);
-                totalViewerCount--;
+                removeViewerConnection(viewerId, viewerData);
+                totalViewerCount = allViewers.size;
             }
         }
     });
@@ -1529,8 +1833,19 @@ function broadcastToAllBroadcasters(message, excludeBroadcasterId = null) {
 
 // 廣播訊息給特定主播的所有觀眾和主播本人
 function handleCohostRelay(senderWs, message) {
+    const senderId = senderWs.broadcasterId;
     const targetId = message.toBroadcasterId || message.toId || message.targetBroadcasterId;
-    if (!targetId) {
+    const sender = senderId && activeBroadcasters.get(senderId);
+    if (senderWs._connectionRole !== 'broadcaster' ||
+        !sender ||
+        sender.ws !== senderWs ||
+        !targetId ||
+        String(targetId) === String(senderId)) {
+        sendJSON(senderWs, {
+            type: 'cohost_error',
+            error: 'invalid_sender_or_target',
+            targetBroadcasterId: targetId ? String(targetId) : null
+        });
         return;
     }
 
@@ -1546,8 +1861,49 @@ function handleCohostRelay(senderWs, message) {
 
     sendJSON(target.ws, {
         ...message,
-        fromBroadcasterId: message.fromBroadcasterId || message.broadcasterId || senderWs.broadcasterId
+        fromBroadcasterId: senderId
     });
+
+    if (message.type === 'cohost_accept') {
+        sender.cohostBroadcasterId = String(targetId);
+        target.cohostBroadcasterId = String(senderId);
+        activeBroadcasters.set(String(senderId), sender);
+        activeBroadcasters.set(String(targetId), target);
+
+        const cohostStarted = {
+            type: 'cohost_started',
+            broadcasterId: String(senderId),
+            cohostBroadcasterId: String(targetId),
+            cohostName: target.userInfo?.displayName || '另一位主播'
+        };
+        broadcastToBroadcasterViewers(String(senderId), cohostStarted);
+        broadcastToBroadcasterViewers(String(targetId), {
+            ...cohostStarted,
+            broadcasterId: String(targetId),
+            cohostBroadcasterId: String(senderId),
+            cohostName: sender.userInfo?.displayName || '另一位主播'
+        });
+    }
+
+    if (message.type === 'cohost_end') {
+        const senderCohostId = sender.cohostBroadcasterId;
+        const targetCohostId = target.cohostBroadcasterId;
+        delete sender.cohostBroadcasterId;
+        delete target.cohostBroadcasterId;
+        activeBroadcasters.set(String(senderId), sender);
+        activeBroadcasters.set(String(targetId), target);
+
+        broadcastToBroadcasterViewers(String(senderId), {
+            type: 'cohost_ended',
+            broadcasterId: String(senderId),
+            cohostBroadcasterId: senderCohostId || String(targetId)
+        });
+        broadcastToBroadcasterViewers(String(targetId), {
+            type: 'cohost_ended',
+            broadcasterId: String(targetId),
+            cohostBroadcasterId: targetCohostId || String(senderId)
+        });
+    }
 }
 
 function broadcastToBroadcasterViewers(broadcasterId, message) {
@@ -1560,19 +1916,29 @@ function broadcastToBroadcasterViewers(broadcasterId, message) {
                     viewerWs.send(JSON.stringify(message));
                 } catch (error) {
                     console.error('發送訊息給觀眾失敗:', error);
-                    // 移除斷線的觀眾
-                    broadcaster.viewers.delete(viewerId);
-                    broadcaster.viewerCount--;
+                    const viewerData = allViewers.get(viewerId);
+                    if (viewerData && viewerData.ws === viewerWs) {
+                        removeViewerConnection(viewerId, viewerData);
+                    }
+                }
+            } else {
+                const viewerData = allViewers.get(viewerId);
+                if (viewerData && viewerData.ws === viewerWs) {
+                    removeViewerConnection(viewerId, viewerData);
                 }
             }
         });
+        broadcaster.viewerCount = broadcaster.viewers.size;
     }
 }
 
 // 更新所有觀眾數量
 function updateAllViewerCounts() {
+    totalViewerCount = allViewers.size;
+
     // 為每個主播更新其觀眾數量
     activeBroadcasters.forEach((broadcaster, broadcasterId) => {
+        broadcaster.viewerCount = broadcaster.viewers.size;
     const countMessage = {
         type: 'viewer_count_update',
             count: broadcaster.viewerCount,
@@ -1587,12 +1953,16 @@ function updateAllViewerCounts() {
         broadcaster.ws.send(JSON.stringify(countMessage));
     }
     });
+
+    totalViewerCount = allViewers.size;
     
     // 發送全局統計
     const globalCountMessage = {
         type: 'global_viewer_count_update',
         totalViewers: totalViewerCount,
-        totalBroadcasters: activeBroadcasters.size
+        totalBroadcasters: Array.from(activeBroadcasters.values()).filter(
+            broadcaster => broadcaster.ws && broadcaster.ws.readyState === WebSocket.OPEN
+        ).length
     };
     
     broadcastToAllViewers(globalCountMessage);
@@ -1604,213 +1974,21 @@ setInterval(() => {
     allViewers.forEach((viewerData, viewerId) => {
         if (viewerData.ws.readyState !== WebSocket.OPEN) {
             console.log('清理斷線觀眾:', viewerId);
-            
-            // 從對應主播的觀眾列表中移除
-            const broadcaster = activeBroadcasters.get(viewerData.streamerId);
-            if (broadcaster) {
-                broadcaster.viewers.delete(viewerId);
-                broadcaster.viewerCount--;
-                activeBroadcasters.set(viewerData.streamerId, broadcaster);
-            }
-            
-            // 從全局觀眾列表移除
-            allViewers.delete(viewerId);
-            totalViewerCount--;
+            handleViewerDisconnect(viewerId, viewerData.ws);
         }
     });
     
     // 清理斷線的主播
     activeBroadcasters.forEach((broadcaster, broadcasterId) => {
-        if (broadcaster.ws.readyState !== WebSocket.OPEN) {
+        if (broadcaster.ws && broadcaster.ws.readyState !== WebSocket.OPEN) {
             console.log('清理斷線主播:', broadcasterId);
-            
-            // 獲取主播資訊
-            const broadcasterInfo = broadcaster.userInfo || { displayName: '主播' };
-            
-            // 通知該主播的所有觀眾
-            broadcaster.viewers.forEach((viewerWs, viewerId) => {
-                if (viewerWs.readyState === WebSocket.OPEN) {
-                    viewerWs.send(JSON.stringify({
-                        type: 'broadcaster_offline',
-                        broadcasterId: broadcasterId,
-                        message: '主播已離線'
-                    }));
-                }
-            });
-            
-            // 通知其他主播有主播離線
-            broadcastToAllBroadcasters({
-                type: 'broadcaster_offline',
-                broadcasterId: broadcasterId,
-                broadcasterInfo: broadcasterInfo,
-                message: `主播 ${broadcasterInfo.displayName} 已離線`
-            }, broadcasterId);
-            
-            // 從全局觀眾列表中移除該主播的觀眾
-            broadcaster.viewers.forEach((viewerWs, viewerId) => {
-                allViewers.delete(viewerId);
-            });
-            
-            // 移除主播
-            activeBroadcasters.delete(broadcasterId);
-            musicStreamStates.delete(broadcasterId);
-            tabAudioStates.delete(broadcasterId);
+            handleBroadcasterDisconnect(broadcasterId, broadcaster.ws);
         }
     });
     
     // 更新觀眾數量
     updateAllViewerCounts();
 }, 30000); // 每30秒檢查一次
-
-// === 登入和註冊路由 ===
-
-// 認證中間件
-function requireAuth(req, res, next) {
-    if (req.session.userId) {
-        next();
-    } else {
-        res.status(401).json({
-            success: false,
-            message: '請先登入'
-        });
-    }
-}
-
-// 檢查用戶是否已在其他地方登入
-function checkUserConflict(userId, sessionId) {
-    const activeUser = activeUsers.get(userId);
-    if (activeUser && activeUser.sessionId !== sessionId) {
-        return true; // 有衝突
-    }
-    return false; // 無衝突
-}
-
-// 登入處理
-app.post('/login', async (req, res) => {
-    const { email, password } = req.body;
-    
-    console.log('🔐 登入嘗試:', { email, password: '*'.repeat(password.length) });
-    
-    try {
-        // 使用資料庫驗證用戶
-        const user = await db.authenticateUser(email, password);
-        
-        // 檢查用戶是否已在其他地方登入
-        if (checkUserConflict(user.id, req.sessionID)) {
-            // 踢掉之前的會話
-            const previousUser = activeUsers.get(user.id);
-            if (previousUser) {
-                await db.deleteSession(previousUser.sessionId);
-            }
-        }
-        
-        // 設置會話
-        req.session.userId = user.id;
-        req.session.user = user;
-        
-        // 記錄活躍用戶
-        activeUsers.set(user.id, {
-            sessionId: req.sessionID,
-            lastActivity: Date.now()
-        });
-        
-        // 創建資料庫會話記錄
-        const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24小時後過期
-        await db.createSession(req.sessionID, user.id, expiresAt, req.ip, req.get('User-Agent'));
-        
-        console.log('✅ 登入成功:', user.displayName);
-        res.json({
-            success: true,
-            message: '登入成功！',
-            user: user,
-            redirectUrl: '/index.html'
-        });
-        
-    } catch (error) {
-        console.log('❌ 登入失敗:', error.message);
-        res.status(401).json({
-            success: false,
-            message: error.message
-        });
-    }
-});
-
-// 註冊處理
-app.post('/register', async (req, res) => {
-    const { username, email, password, confirmPassword } = req.body;
-    
-    console.log('📝 註冊嘗試:', { username, email });
-    
-    // 檢查密碼是否一致
-    if (password !== confirmPassword) {
-        return res.status(400).json({
-            success: false,
-            message: '兩次輸入的密碼不一致'
-        });
-    }
-    
-    // 檢查密碼強度
-    if (password.length < 6) {
-        return res.status(400).json({
-            success: false,
-            message: '密碼至少需要6個字符'
-        });
-    }
-    
-    try {
-        // 使用資料庫創建用戶
-        const newUser = await db.createUser(username, email, password, username);
-        
-        console.log('✅ 註冊成功:', username);
-        res.json({
-            success: true,
-            message: '註冊成功！請使用新帳號登入',
-            redirectUrl: '/login.html'
-        });
-        
-    } catch (error) {
-        console.log('❌ 註冊失敗:', error.message);
-        res.status(400).json({
-            success: false,
-            message: error.message
-        });
-    }
-});
-
-// 獲取當前用戶信息
-app.get('/api/user/current', async (req, res) => {
-    try {
-        if (!req.session.userId) {
-            return res.status(401).json({
-                success: false,
-                message: '用戶未登入'
-            });
-        }
-        
-        const user = await db.getUserById(req.session.userId);
-        if (!user) {
-            return res.status(404).json({
-                success: false,
-                message: '用戶不存在'
-            });
-        }
-        
-        // 移除敏感信息
-        const { password_hash, ...userInfo } = user;
-        
-        res.json({
-            success: true,
-            user: userInfo
-        });
-        
-    } catch (error) {
-        console.error('獲取用戶信息失敗:', error);
-        res.status(500).json({
-            success: false,
-            message: '伺服器錯誤'
-        });
-    }
-});
 
 // 聊天記錄 API
 app.get('/api/chat/history', async (req, res) => {
@@ -1830,171 +2008,6 @@ app.get('/api/chat/history', async (req, res) => {
     }
 });
 
-// 更新用戶頭像
-app.post('/api/user/avatar', async (req, res) => {
-    try {
-        if (!req.session.userId) {
-            return res.status(401).json({
-                success: false,
-                message: '用戶未登入'
-            });
-        }
-        
-        const { avatarUrl } = req.body;
-        
-        if (!avatarUrl) {
-            return res.status(400).json({
-                success: false,
-                message: '請提供頭像 URL'
-            });
-        }
-        
-        await db.updateUserAvatar(req.session.userId, avatarUrl);
-        
-        res.json({
-            success: true,
-            message: '頭像更新成功'
-        });
-        
-    } catch (error) {
-        console.error('更新頭像失敗:', error);
-        res.status(500).json({
-            success: false,
-            message: '伺服器錯誤'
-        });
-    }
-});
-
-// 登出處理
-app.post('/logout', async (req, res) => {
-    try {
-        if (req.session.userId) {
-            // 從活躍用戶列表中移除
-            activeUsers.delete(req.session.userId);
-            
-            // 刪除資料庫中的會話
-            await db.deleteSession(req.sessionID);
-            
-            // 銷毀會話
-            req.session.destroy((err) => {
-                if (err) {
-                    console.error('銷毀會話失敗:', err);
-                }
-            });
-            
-            console.log('✅ 用戶已登出');
-        }
-        
-        res.json({
-            success: true,
-            message: '已成功登出'
-        });
-        
-    } catch (error) {
-        console.error('登出失敗:', error);
-        res.status(500).json({
-            success: false,
-            message: '登出失敗'
-        });
-    }
-});
-
-// 獲取當前用戶資訊
-app.get('/api/user', requireAuth, async (req, res) => {
-    try {
-        const user = await db.getUserById(req.session.userId);
-        res.json({
-            success: true,
-            user: user
-        });
-    } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: '獲取用戶資訊失敗'
-        });
-    }
-});
-
-// 檢查會話狀態
-app.get('/api/session/check', async (req, res) => {
-    try {
-        if (!req.session.userId) {
-            return res.json({
-                authenticated: false
-            });
-        }
-        
-        // 檢查是否有會話衝突
-        if (checkUserConflict(req.session.userId, req.sessionID)) {
-            // 強制登出
-            req.session.destroy();
-            return res.json({
-                authenticated: false,
-                conflict: true,
-                message: '您的帳號已在其他地方登入'
-            });
-        }
-        
-        // 更新最後活動時間
-        const activeUser = activeUsers.get(req.session.userId);
-        if (activeUser) {
-            activeUser.lastActivity = Date.now();
-        }
-        
-        const user = await db.getUserById(req.session.userId);
-        res.json({
-            authenticated: true,
-            user: user
-        });
-        
-    } catch (error) {
-        res.json({
-            authenticated: false
-        });
-    }
-});
-
-// 獲取活躍用戶數量（管理員功能）
-app.get('/api/admin/active-users', requireAuth, (req, res) => {
-    // 這裡可以添加管理員權限檢查
-    res.json({
-        activeUsersCount: activeUsers.size,
-        activeUsers: Array.from(activeUsers.entries()).map(([userId, info]) => ({
-            userId,
-            sessionId: info.sessionId,
-            lastActivity: new Date(info.lastActivity)
-        }))
-    });
-});
-
-// === 管理員：踢人 / 禁言 API (簡易示例，實務應加角色驗證) ===
-app.post('/api/admin/kick', requireAuth, (req,res)=>{
-    const { viewerId } = req.body;
-    if(!viewerId) return res.status(400).json({ success:false, message:'缺少 viewerId' });
-    kickedViewers.add(viewerId);
-    // 斷線該 viewer
-    const ws = viewers.get(viewerId);
-    if(ws && ws.readyState === WebSocket.OPEN){
-        try { ws.close(4001, 'kicked'); } catch(e){}
-    }
-    viewers.delete(viewerId);
-    res.json({ success:true, message:`已踢出 ${viewerId}` });
-});
-
-app.post('/api/admin/mute', requireAuth, (req,res)=>{
-    const { viewerId } = req.body;
-    if(!viewerId) return res.status(400).json({ success:false, message:'缺少 viewerId' });
-    mutedViewers.add(viewerId);
-    res.json({ success:true, message:`已禁言 ${viewerId}` });
-});
-
-app.post('/api/admin/unmute', requireAuth, (req,res)=>{
-    const { viewerId } = req.body;
-    if(!viewerId) return res.status(400).json({ success:false, message:'缺少 viewerId' });
-    mutedViewers.delete(viewerId);
-    res.json({ success:true, message:`已解除禁言 ${viewerId}` });
-});
-
 // 獲取正在直播的用戶列表
 app.get('/api/live-streams', async (req, res) => {
     try {
@@ -2004,7 +2017,7 @@ app.get('/api/live-streams', async (req, res) => {
         for (const [broadcasterId, broadcasterData] of activeBroadcasters.entries()) {
             if (broadcasterData && broadcasterData.ws && broadcasterData.ws.readyState === WebSocket.OPEN) {
                 // 使用主播數據中的觀眾數量
-                const viewerCount = broadcasterData.viewerCount || 0;
+                const viewerCount = broadcasterData.viewers.size;
                 
                 // 優先使用WebSocket中的用戶資訊
                 console.log('🔍 [DEBUG] 處理直播流:', broadcasterId, 'userInfo:', broadcasterData.userInfo);
@@ -2066,9 +2079,12 @@ app.get('/api/live-streams', async (req, res) => {
         res.json({
             success: true,
             streams: liveStreams,
-            totalStreams: liveStreams.length,
-            totalViewers: totalViewerCount,
-            totalBroadcasters: activeBroadcasters.size
+            totalStreams: liveStreams.filter(stream => stream.isStreaming).length,
+            totalViewers: allViewers.size,
+            totalBroadcasters: liveStreams.length,
+            totalInteractions: Array.from(chatUsers.keys()).filter(
+                ws => ws.readyState === WebSocket.OPEN
+            ).length
         });
         
     } catch (error) {
@@ -2111,22 +2127,28 @@ app.post('/api/switch-broadcaster', (req, res) => {
             });
         }
         
-        // 從舊主播的觀眾列表中移除
-        if (fromBroadcasterId && activeBroadcasters.has(fromBroadcasterId)) {
-            const fromBroadcaster = activeBroadcasters.get(fromBroadcasterId);
-            fromBroadcaster.viewers.delete(viewerId);
-            fromBroadcaster.viewerCount--;
-            activeBroadcasters.set(fromBroadcasterId, fromBroadcaster);
+        const currentBroadcasterId = viewerData.streamerId || fromBroadcasterId;
+        if (currentBroadcasterId !== toBroadcasterId) {
+            const currentBroadcaster = activeBroadcasters.get(currentBroadcasterId);
+            if (currentBroadcaster && currentBroadcaster.viewers.get(viewerId) === viewerData.ws) {
+                currentBroadcaster.viewers.delete(viewerId);
+                currentBroadcaster.viewerCount = currentBroadcaster.viewers.size;
+            }
         }
         
         // 添加到新主播的觀眾列表
         targetBroadcaster.viewers.set(viewerId, viewerData.ws);
-        targetBroadcaster.viewerCount++;
+        targetBroadcaster.viewerCount = targetBroadcaster.viewers.size;
         activeBroadcasters.set(toBroadcasterId, targetBroadcaster);
         
         // 更新觀眾的streamerId
         viewerData.streamerId = toBroadcasterId;
         allViewers.set(viewerId, viewerData);
+        for (const connection of activeConnections.values()) {
+            if (connection.type === 'viewer' && connection.userId === viewerId && connection.ws === viewerData.ws) {
+                connection.streamerId = toBroadcasterId;
+            }
+        }
         
         // 發送切換成功消息給觀眾
         viewerData.ws.send(JSON.stringify({
@@ -2165,95 +2187,6 @@ app.post('/api/switch-broadcaster', (req, res) => {
         });
     }
 });
-
-// 忘記密碼處理
-app.post('/forgot-password', async (req, res) => {
-    const { email } = req.body;
-    
-    console.log('🔑 忘記密碼請求:', email);
-    
-    try {
-        // 檢查用戶是否存在（不透露密碼）
-        const user = await db.getUserByEmail(email);
-        
-        console.log('✅ 找到用戶，模擬發送重設郵件');
-        res.json({
-            success: true,
-            message: '如果該郵箱存在於我們的系統中，重設密碼連結已發送到您的電子郵件'
-        });
-    } catch (error) {
-        // 為了安全，即使用戶不存在也返回成功訊息
-        res.json({
-            success: true,
-            message: '如果該郵箱存在於我們的系統中，重設密碼連結已發送到您的電子郵件'
-        });
-    }
-});
-
-// 獲取測試帳號列表（開發用）
-app.get('/api/test-accounts', async (req, res) => {
-    if (isProduction || process.env.ENABLE_DEMO_ACCOUNTS !== 'true') {
-        return res.sendStatus(404);
-    }
-
-    try {
-        const accounts = [
-            {
-                username: 'testuser1',
-                email: 'test1@vibelo.com', 
-                password: process.env.DEMO_TESTUSER1_PASSWORD,
-                displayName: '測試用戶一號'
-            },
-            {
-                username: 'demouser',
-                email: 'demo@vibelo.com',
-                password: process.env.DEMO_DEMOUSER_PASSWORD,
-                displayName: '演示用戶'
-            },
-            {
-                username: 'admin',
-                email: 'admin@vibelo.com',
-                password: process.env.DEMO_ADMIN_PASSWORD,
-                displayName: '管理員'
-            }
-        ].filter(account => account.password);
-        
-        res.json({
-            success: true,
-            accounts: accounts,
-            message: '這些是預設的測試帳號'
-        });
-    } catch (error) {
-        res.status(500).json({
-            success: false,
-            message: '無法獲取測試帳號'
-        });
-    }
-});
-
-// 定期清理過期會話和非活躍用戶
-setInterval(async () => {
-    try {
-        // 清理資料庫中的過期會話
-        await db.cleanupExpiredSessions();
-        
-        // 清理長時間非活躍的用戶
-        const now = Date.now();
-        const inactiveThreshold = 30 * 60 * 1000; // 30分鐘
-        
-        for (const [userId, userInfo] of activeUsers.entries()) {
-            if (now - userInfo.lastActivity > inactiveThreshold) {
-                console.log(`清理非活躍用戶: ${userId}`);
-                activeUsers.delete(userId);
-                await db.deleteSession(userInfo.sessionId);
-            }
-        }
-        
-        console.log(`✅ 會話清理完成，當前活躍用戶: ${activeUsers.size}`);
-    } catch (error) {
-        console.error('清理會話時發生錯誤:', error);
-    }
-}, 10 * 60 * 1000); // 每10分鐘執行一次
 
 // 伺服器優雅關閉處理
 let isShuttingDown = false;
@@ -2578,73 +2511,112 @@ function broadcastToAllClients(message) {
 }
 
 // 🎵 音樂流狀態處理函數
+function getAudioBroadcasterId(ws, message) {
+    const broadcasterId = message && message.broadcasterId
+        ? String(message.broadcasterId)
+        : (ws && ws.broadcasterId ? String(ws.broadcasterId) : (ws && ws.streamerId ? String(ws.streamerId) : ''));
+    return broadcasterId || null;
+}
+
+function getMusicStreamState(ws, message) {
+    const broadcasterId = getAudioBroadcasterId(ws, message);
+    if (!broadcasterId) {
+        return null;
+    }
+
+    if (!musicStreamStates.has(broadcasterId)) {
+        musicStreamStates.set(broadcasterId, {
+            isPlaying: false,
+            currentVideoId: null,
+            volume: 100,
+            isMuted: false,
+            broadcasterId
+        });
+    }
+    return musicStreamStates.get(broadcasterId);
+}
+
+function getTabAudioState(ws, message) {
+    const broadcasterId = getAudioBroadcasterId(ws, message);
+    if (!broadcasterId) {
+        return null;
+    }
+
+    if (!tabAudioStates.has(broadcasterId)) {
+        tabAudioStates.set(broadcasterId, {
+            enabled: false,
+            audioType: 'tab',
+            broadcasterId
+        });
+    }
+    return tabAudioStates.get(broadcasterId);
+}
+
 function handleRequestMusicStreamState(wss, message) {
     console.log('🎵 收到音樂流狀態查詢請求:', message.viewerId);
-    
-    // 回傳當前音樂流狀態
+
+    const state = getMusicStreamState(wss, message);
+    if (!state) {
+        sendJSON(wss, {
+            type: 'error',
+            error: 'broadcaster_not_found',
+            message: '找不到主播音樂狀態'
+        });
+        return;
+    }
+
     sendJSON(wss, {
         type: 'music_stream_state',
-        isPlaying: musicStreamState.isPlaying,
-        currentVideoId: musicStreamState.currentVideoId,
-        volume: musicStreamState.volume,
-        isMuted: musicStreamState.isMuted,
-        broadcasterId: musicStreamState.broadcasterId,
+        isPlaying: state.isPlaying,
+        currentVideoId: state.currentVideoId,
+        volume: state.volume,
+        isMuted: state.isMuted,
+        broadcasterId: state.broadcasterId,
         timestamp: Date.now()
     });
 }
 
-function handleMusicStreamChange(message) {
+function handleMusicStreamChange(ws, message) {
     console.log('🎵 音樂流狀態變更:', message);
-    
-    // 更新音樂流狀態
-    if (message.data) {
-        musicStreamState.isPlaying = message.data.isPlaying || false;
-        musicStreamState.currentVideoId = message.data.currentVideoId || null;
-        musicStreamState.volume = message.data.volume || 100;
-        musicStreamState.isMuted = message.data.isMuted || false;
-        musicStreamState.broadcasterId = message.broadcasterId || null;
+
+    const state = getMusicStreamState(ws, message);
+    if (!state) {
+        console.warn('無法更新音樂狀態：缺少主播 ID');
+        return false;
     }
-    
-    // 廣播音樂狀態變更給所有觀眾
+
+    if (message.data) {
+        state.isPlaying = message.data.isPlaying === true;
+        state.currentVideoId = message.data.currentVideoId || null;
+        state.volume = Number.isFinite(message.data.volume) ? message.data.volume : 100;
+        state.isMuted = message.data.isMuted === true;
+    }
+
     const broadcastMessage = {
         type: 'music_stream_state_update',
-        isPlaying: musicStreamState.isPlaying,
-        currentVideoId: musicStreamState.currentVideoId,
-        volume: musicStreamState.volume,
-        isMuted: musicStreamState.isMuted,
-        broadcasterId: musicStreamState.broadcasterId,
+        isPlaying: state.isPlaying,
+        currentVideoId: state.currentVideoId,
+        volume: state.volume,
+        isMuted: state.isMuted,
+        broadcasterId: state.broadcasterId,
         timestamp: Date.now()
     };
-    
-    // 發送給所有WebSocket觀眾
-    if (wss && wss.clients) {
-        wss.clients.forEach(ws => {
-            if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify(broadcastMessage));
-            }
-        });
-    }
-    
-    // 發送給輪詢觀眾
-    broadcastToPollingClients(broadcastMessage);
+
+    broadcastToBroadcasterViewers(state.broadcasterId, broadcastMessage);
     
     console.log('📡 音樂流狀態已廣播給所有觀眾');
+    return true;
 }
 
 // 主播開始播放音樂時的處理
 function handleMusicStart(videoId, broadcasterId) {
     if (!broadcasterId) {
-        broadcasterId = musicStreamState.broadcasterId;
+        return;
     }
-    
-    musicStreamState.isPlaying = true;
-    musicStreamState.currentVideoId = videoId;
-    musicStreamState.broadcasterId = broadcasterId;
     
     console.log('🎵 主播開始播放音樂:', videoId);
     
-    // 廣播音樂開始消息
-    handleMusicStreamChange({
+    handleMusicStreamChange(null, {
         type: 'music_start',
         data: {
             isPlaying: true,
@@ -2657,66 +2629,66 @@ function handleMusicStart(videoId, broadcasterId) {
 
 // 主播停止播放音樂時的處理
 function handleMusicStop(broadcasterId) {
-    musicStreamState.isPlaying = false;
-    musicStreamState.currentVideoId = null;
-    
     console.log('🎵 主播停止播放音樂');
     
-    // 廣播音樂停止消息
-    handleMusicStreamChange({
+    handleMusicStreamChange(null, {
         type: 'music_stop',
         data: {
             isPlaying: false,
             currentVideoId: null,
             broadcasterId: broadcasterId
-        }
+        },
+        broadcasterId
     });
 }
 
 // 🎵 分頁音訊狀態處理函數
-function handleTabAudioChange(message) {
+function handleTabAudioChange(ws, message) {
     console.log('🎵 分頁音訊狀態變更:', message);
-    
-    // 更新分頁音訊狀態
-    if (message.data) {
-        tabAudioState.enabled = message.data.enabled || false;
-        tabAudioState.audioType = message.data.audioType || 'tab';
-        tabAudioState.broadcasterId = message.broadcasterId || message.data.broadcasterId || null;
+
+    const state = getTabAudioState(ws, message);
+    if (!state) {
+        console.warn('無法更新分頁音訊狀態：缺少主播 ID');
+        return false;
     }
-    
-    // 廣播分頁音訊狀態變更給所有觀眾
+
+    if (message.data) {
+        state.enabled = message.data.enabled === true;
+        state.audioType = message.data.audioType || 'tab';
+    }
+
     const broadcastMessage = {
         type: 'tab_audio_state_update',
-        enabled: tabAudioState.enabled,
-        audioType: tabAudioState.audioType,
-        broadcasterId: tabAudioState.broadcasterId,
+        enabled: state.enabled,
+        audioType: state.audioType,
+        broadcasterId: state.broadcasterId,
         timestamp: Date.now()
     };
-    
-    // 發送給所有WebSocket觀眾
-    if (wss && wss.clients) {
-        wss.clients.forEach(ws => {
-            if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify(broadcastMessage));
-            }
-        });
-    }
-    
-    // 發送給輪詢觀眾
-    broadcastToPollingClients(broadcastMessage);
+
+    broadcastToBroadcasterViewers(state.broadcasterId, broadcastMessage);
     
     console.log('📡 分頁音訊狀態已廣播給所有觀眾');
+    return true;
 }
 
 function handleRequestTabAudioState(wss, message) {
     console.log('🎵 收到分頁音訊狀態查詢請求:', message.viewerId);
-    
-    // 回傳當前分頁音訊狀態
+
+    const state = getTabAudioState(wss, message);
+    if (!state) {
+        sendJSON(wss, {
+            type: 'error',
+            error: 'broadcaster_not_found',
+            message: '找不到主播分頁音訊狀態'
+        });
+        return;
+    }
+
     sendJSON(wss, {
         type: 'tab_audio_state',
-        enabled: tabAudioState.enabled,
-        audioType: tabAudioState.audioType,
-        broadcasterId: tabAudioState.broadcasterId,
+        enabled: state.enabled,
+        audioType: state.audioType,
+        broadcasterId: state.broadcasterId,
         timestamp: Date.now()
     });
 }
@@ -2724,21 +2696,31 @@ function handleRequestTabAudioState(wss, message) {
 // 🎵 處理音訊流狀態查詢請求（整合音樂和分頁音訊）
 function handleRequestAudioStreamStatus(wss, message) {
     console.log('🎵 收到音訊流狀態查詢請求:', message.viewerId);
-    
-    // 整合音樂流和分頁音訊狀態
+
+    const musicState = getMusicStreamState(wss, message);
+    const tabState = getTabAudioState(wss, message);
+    if (!musicState || !tabState) {
+        sendJSON(wss, {
+            type: 'error',
+            error: 'broadcaster_not_found',
+            message: '找不到主播音訊狀態'
+        });
+        return;
+    }
+
     const audioStreamStatus = {
         type: 'audio_stream_status',
         musicStream: {
-            isPlaying: musicStreamState.isPlaying,
-            currentVideoId: musicStreamState.currentVideoId,
-            volume: musicStreamState.volume,
-            isMuted: musicStreamState.isMuted,
-            broadcasterId: musicStreamState.broadcasterId
+            isPlaying: musicState.isPlaying,
+            currentVideoId: musicState.currentVideoId,
+            volume: musicState.volume,
+            isMuted: musicState.isMuted,
+            broadcasterId: musicState.broadcasterId
         },
         tabAudioStream: {
-            enabled: tabAudioState.enabled,
-            audioType: tabAudioState.audioType,
-            broadcasterId: tabAudioState.broadcasterId
+            enabled: tabState.enabled,
+            audioType: tabState.audioType,
+            broadcasterId: tabState.broadcasterId
         },
         timestamp: Date.now()
     };
@@ -2749,36 +2731,31 @@ function handleRequestAudioStreamStatus(wss, message) {
 
 // 主播啟用分頁音訊時的處理
 function handleTabAudioEnabled(broadcasterId) {
-    tabAudioState.enabled = true;
-    tabAudioState.broadcasterId = broadcasterId;
-    
     console.log('🎵 主播啟用分頁音訊分享');
     
-    // 廣播分頁音訊啟用消息
-    handleTabAudioChange({
+    handleTabAudioChange(null, {
         type: 'tab_audio_enabled',
         data: {
             enabled: true,
             audioType: 'tab',
             broadcasterId: broadcasterId
-        }
+        },
+        broadcasterId
     });
 }
 
 // 主播停用分頁音訊時的處理
 function handleTabAudioDisabled(broadcasterId) {
-    tabAudioState.enabled = false;
-    
     console.log('🎵 主播停用分頁音訊分享');
     
-    // 廣播分頁音訊停用消息
-    handleTabAudioChange({
+    handleTabAudioChange(null, {
         type: 'tab_audio_disabled',
         data: {
             enabled: false,
             audioType: 'tab',
             broadcasterId: broadcasterId
-        }
+        },
+        broadcasterId
     });
 }
 
@@ -2796,7 +2773,7 @@ httpServer.on('error', (error) => {
 });
 
 httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
-    console.log('🚀 VibeLo 直播平台伺服器已啟動');
+    console.log('🚀 Live platform 直播平台伺服器已啟動');
     console.log(`🌐 HTTP 伺服器運行在: http://0.0.0.0:${HTTP_PORT}`);
     console.log(`🏠 本機訪問: http://localhost:${HTTP_PORT}`);
     console.log(`🌍 外網訪問(Cloudflare Tunnel): https://www.vibelo.live`);

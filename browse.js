@@ -12,7 +12,7 @@ function updateUserAvatar() {
     if (!userAvatar) return;
     
     try {
-        const currentUser = JSON.parse(localStorage.getItem('currentUser'));
+        const currentUser = window.participantStore?.get();
         if (currentUser && currentUser.displayName) {
             userAvatar.title = currentUser.displayName;
             // 如果有頭像URL，可以設置頭像圖片
@@ -49,24 +49,14 @@ document.addEventListener('DOMContentLoaded', function() {
 
 // 載入當前用戶
 async function loadCurrentUser() {
-    try {
-        const response = await fetch('/api/user/current');
-        const data = await response.json();
-        
-        if (data.success && data.user) {
-            currentUser = data.user;
-            updateUserDisplay(currentUser);
-            console.log('✅ 用戶已登入:', currentUser.displayName);
-        } else {
-            console.log('⚠️ 用戶未登入，使用訪客模式');
-            currentUser = null;
-            updateUserDisplay(null);
-        }
-    } catch (error) {
-        console.error('載入用戶信息失敗:', error);
-        currentUser = null;
-        updateUserDisplay(null);
+    const participant = window.participantStore && window.participantStore.require('viewer');
+    if (!participant) {
+        return;
     }
+
+    currentUser = participant;
+    window.currentUser = participant;
+    updateUserDisplay(participant);
 }
 
 // 更新用戶顯示
@@ -435,7 +425,7 @@ function watchStream() {
     console.log('觀看直播:', selectedStreamer.broadcasterId);
     
     // 構建觀看URL
-    const viewerUrl = `viewer.html?broadcaster=${selectedStreamer.broadcasterId}`;
+    const viewerUrl = `viewer.html?broadcaster=${encodeURIComponent(String(selectedStreamer.broadcasterId))}`;
     
     // 關閉模態框
     closeStreamerModal();
@@ -472,17 +462,13 @@ function toggleUserMenu() {
         return;
     }
     
-    // 嘗試從localStorage獲取用戶信息
+    // 使用目前分頁的參與者資訊
     let currentUserName = '用戶';
-    try {
-        const currentUser = JSON.parse(localStorage.getItem('currentUser'));
-        if (currentUser && currentUser.displayName) {
-            currentUserName = currentUser.displayName;
-        } else if (userAvatar.title) {
-            currentUserName = userAvatar.title;
-        }
-    } catch (error) {
-        console.log('無法獲取用戶信息，使用默認名稱');
+    const participant = window.participantStore?.get();
+    if (participant && participant.displayName) {
+        currentUserName = participant.displayName;
+    } else if (userAvatar.title) {
+        currentUserName = userAvatar.title;
     }
     
     // 創建下拉選單
@@ -547,26 +533,7 @@ function toggleUserMenu() {
 
 // 登出功能
 async function logout() {
-    try {
-        const response = await fetch('/logout', {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json'
-            }
-        });
-        
-        const data = await response.json();
-        
-        if (data.success) {
-            window.location.href = '/index.html';
-        } else {
-            console.error('登出失敗:', data.message);
-            alert('登出失敗，請稍後再試');
-        }
-    } catch (error) {
-        console.error('登出錯誤:', error);
-        alert('登出失敗，請檢查網路連接');
-    }
+    window.participantStore.clear();
 }
 
 // 移除不再需要的移動端菜單函數

@@ -26,15 +26,6 @@ class MusicStreamReconnectManager {
         
         console.log('🎵 音樂流重連管理器已啟用，觀眾ID:', viewerId);
         
-    // 發送音樂狀態查詢請求
-    this.requestMusicStreamState();
-    
-    // 🎵 請求分頁音訊狀態
-    this.requestTabAudioState();
-    
-    // 設置定期檢查音樂狀態
-    this.startPeriodicCheck();
-        
         // 監聽頁面重整事件
         this.setupPageRefreshHandler();
     }
@@ -206,16 +197,6 @@ class MusicStreamReconnectManager {
         }
     }
 
-    // 開始定期檢查
-    startPeriodicCheck() {
-        setInterval(() => {
-            if (this.isEnabled && this.socket && this.socket.readyState === WebSocket.OPEN) {
-                // 每30秒檢查一次音樂狀態
-                this.requestMusicStreamState();
-            }
-        }, 30000);
-    }
-
     // 設置頁面重整處理器
     setupPageRefreshHandler() {
         // 在頁面卸載前保存音樂狀態
@@ -233,8 +214,6 @@ class MusicStreamReconnectManager {
         }, 2000);
     });
     
-    // 🎵 觀眾重整後的音訊狀態檢測
-    this.requestAudioStreamStatus();
     }
 
     // 從本地存儲恢復音樂狀態

@@ -29,7 +29,7 @@ const certInfo = {
     country: 'TW',
     state: 'Taiwan',
     locality: 'Taipei',
-    organization: 'VibeLo',
+    organization: 'Live platform',
     organizationalUnit: 'Development',
     commonName: 'localhost',
     emailAddress: 'dev@vibelo.com'

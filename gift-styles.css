@@ -18,6 +18,23 @@
     transition: all 0.3s ease;
 }
 
+.wallet-balance {
+    width: 100%;
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(255, 215, 0, 0.15);
+    color: #fff;
+    font-size: 12px;
+    text-align: center;
+    white-space: nowrap;
+}
+
+.gift-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+    transform: none;
+}
+
 .gift-sidebar:hover {
     background: rgba(0, 0, 0, 0.8);
     border-color: rgba(255, 255, 255, 0.3);

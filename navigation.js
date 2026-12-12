@@ -182,8 +182,6 @@ const navigation = {
         home: 'index.html',
         livestream: 'livestream_platform.html',
         viewer: 'viewer.html',
-        login: 'login.html',
-        register: 'register.html',
         profile: 'profile.html',
         settings: 'settings.html',
         preview: 'preview.html'
@@ -191,7 +189,7 @@ const navigation = {
 
     // 檢查訪問權限
     checkPermission() {
-        const currentUser = localStorage.getItem('currentUser');
+        const currentUser = sessionStorage.getItem('currentUser');
         if (!currentUser) {
             this.goToLogin();
             return false;
@@ -214,14 +212,6 @@ const navigation = {
         window.location.href = this.pages.viewer;
     },
 
-    goToLogin() {
-        window.location.href = this.pages.login;
-    },
-
-    goToRegister() {
-        window.location.href = this.pages.register;
-    },
-
     goToPreview() {
         window.location.href = this.pages.preview;
     },
@@ -239,7 +229,7 @@ const navigation = {
     },
 
     logout() {
-        localStorage.removeItem('currentUser');
+        sessionStorage.removeItem('currentUser');
         sessionStorage.clear();
         this.goToPreview();
     },
@@ -259,8 +249,7 @@ const navigation = {
         // 保存當前頁面路徑
         const currentPath = window.location.pathname;
         
-        // 排除登入和預覽頁面
-        if (!currentPath.includes('login.html') && !currentPath.includes('preview.html')) {
+        if (!currentPath.includes('preview.html')) {
             sessionStorage.setItem('previousPage', currentPath);
         }
 
@@ -270,7 +259,7 @@ const navigation = {
 
     // 更新導航欄用戶信息
     updateUserNav() {
-        const currentUser = JSON.parse(localStorage.getItem('currentUser'));
+        const currentUser = JSON.parse(sessionStorage.getItem('currentUser'));
         const userMenu = document.getElementById('userMenu');
         
         if (userMenu && currentUser) {
