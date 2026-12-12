@@ -2,6 +2,7 @@
 //
 // 用真的 Chrome 開啟主持人與觀眾頁面，並以可辨識的假來源取代裝置：
 //   鏡頭 = 綠色(第二支為黃色)、螢幕 = 紅色 + 900Hz、麥克風 = 440Hz(第二支 600Hz)、分頁聲音 = 1400Hz
+//   第二位主持人的聲音使用不同頻率(b-mic / b-screen / b-tab)，以分辨聲音是誰的
 // 再從「觀眾端收到的畫面顏色與聲音頻率」判斷結果。
 //
 // 執行：npm run test:e2e   (可用 CHROME_PATH 指定瀏覽器位置)
@@ -32,7 +33,10 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
 // ---------- 注入頁面的程式 ----------
 
-function installFakeMedia() {
+function installFakeMedia(isSecondHost) {
+    const tones = isSecondHost
+        ? { mic1: 520, mic2: 680, screen: 1100, tab: 1700 }
+        : { mic1: 440, mic2: 600, screen: 900, tab: 1400 };
     const contexts = [];
     function videoTrack(color, width, height) {
         const canvas = document.createElement('canvas');
@@ -87,7 +91,7 @@ function installFakeMedia() {
             tracks.push(videoTrack(deviceOf(constraints.video) === 'cam2' ? '#ffff00' : '#00c000', 640, 480));
         }
         if (constraints.audio) {
-            tracks.push(audioTrack(deviceOf(constraints.audio) === 'mic2' ? 600 : 440));
+            tracks.push(audioTrack(deviceOf(constraints.audio) === 'mic2' ? tones.mic2 : tones.mic1));
         }
         return new MediaStream(tracks);
     };
@@ -98,11 +102,38 @@ function installFakeMedia() {
         const isTab = window.__fake.displayMode === 'tab';
         const stream = new MediaStream([
             videoTrack(isTab ? '#0000ff' : '#e00000', 1280, 720),
-            audioTrack(isTab ? 1400 : 900)
+            audioTrack(isTab ? tones.tab : tones.screen)
         ]);
         window.__fake.lastDisplay = stream;
         return stream;
     };
+}
+
+// 列出 video 元素目前播放的聲音來源
+async function measureAudio(video) {
+    const audio = [];
+    const audioTracks = video && video.srcObject ? video.srcObject.getAudioTracks().filter(t => t.readyState === 'live') : [];
+    if (audioTracks.length) {
+        const context = new AudioContext();
+        await context.resume();
+        const analyser = context.createAnalyser();
+        analyser.fftSize = 8192;
+        analyser.smoothingTimeConstant = 0;
+        context.createMediaStreamSource(new MediaStream(audioTracks)).connect(analyser);
+        await new Promise(resolve => setTimeout(resolve, 500));
+        const data = new Float32Array(analyser.frequencyBinCount);
+        analyser.getFloatFrequencyData(data);
+        const level = frequency => {
+            const bin = Math.round(frequency / (context.sampleRate / analyser.fftSize));
+            return Math.max(...data.slice(bin - 2, bin + 3));
+        };
+        for (const [name, frequency] of [['mic', 440], ['mic2', 600], ['screen', 900], ['tab', 1400],
+            ['b-mic', 520], ['b-screen', 1100], ['b-tab', 1700]]) {
+            if (level(frequency) > -50) audio.push(name);
+        }
+        await context.close();
+    }
+    return audio.join('+') || 'none';
 }
 
 async function measureViewer() {
@@ -146,31 +177,10 @@ async function measureViewer() {
         if (result !== 'none') pipResults.push(result);
     }
 
-    const audio = [];
-    const audioTracks = main && main.srcObject ? main.srcObject.getAudioTracks().filter(t => t.readyState === 'live') : [];
-    if (audioTracks.length) {
-        const context = new AudioContext();
-        await context.resume();
-        const analyser = context.createAnalyser();
-        analyser.fftSize = 8192;
-        analyser.smoothingTimeConstant = 0;
-        context.createMediaStreamSource(new MediaStream(audioTracks)).connect(analyser);
-        await new Promise(resolve => setTimeout(resolve, 500));
-        const data = new Float32Array(analyser.frequencyBinCount);
-        analyser.getFloatFrequencyData(data);
-        const level = frequency => {
-            const bin = Math.round(frequency / (context.sampleRate / analyser.fftSize));
-            return Math.max(...data.slice(bin - 2, bin + 3));
-        };
-        for (const [name, frequency] of [['mic', 440], ['mic2', 600], ['screen', 900], ['tab', 1400]]) {
-            if (level(frequency) > -50) audio.push(name);
-        }
-        await context.close();
-    }
     return {
         main: mainResult,
         pip: pipResults.sort().join('+') || 'none',
-        audio: audio.join('+') || 'none',
+        audio: await window.__measureAudio(main),
         muted: Boolean(main && main.muted)
     };
 }
@@ -251,7 +261,8 @@ async function openPage(participant, url) {
     await send('Runtime.enable');
     await send('Page.enable');
     await send('Page.addScriptToEvaluateOnNewDocument', {
-        source: `(${installFakeMedia})();
+        source: `(${installFakeMedia})(${Boolean(participant.secondHost)});
+            window.__measureAudio = ${measureAudio};
             if (location.protocol.startsWith('http')) {
                 localStorage.clear();
                 sessionStorage.setItem('currentUser', ${JSON.stringify(JSON.stringify(participant))});
@@ -294,6 +305,16 @@ async function expectViewer(viewer, label, expected) {
 function check(label, ok, detail = '') {
     if (!ok) failures += 1;
     console.log(`${ok ? '  ok  ' : ' FAIL '} ${label}${ok ? '' : ` ${detail}`}`);
+}
+
+async function expectCohostAudio(host, label, expected) {
+    let actual;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        await sleep(1000);
+        actual = await host.evaluate('window.__measureAudio(document.getElementById("cohostVideo"))');
+        if (actual === expected) break;
+    }
+    check(label, actual === expected, `預期 ${expected}，實際 ${actual}`);
 }
 
 const view = (main, pip, audio) => ({ main, pip, audio, muted: false });
@@ -421,26 +442,46 @@ const scenarios = {
 
     async cohost() {
         const { host, viewer } = await startPair('hosta');
-        const other = await openHost('hostb');
+        const other = await openHost('hostb', { secondHost: true });
         await waitFor(() => other.evaluate('isStreaming'), '第二位主持人開始直播');
         await sleep(1500);
+        const otherViewer = await openViewer('hostb-viewer', 'hostb');
+        await waitFor(() => otherViewer.evaluate('peerConnection && peerConnection.connectionState === "connected"'), '第二位觀眾連線');
         await host.evaluate('inviteCohost("hostb")');
         await waitFor(() => other.evaluate('Boolean(pendingCohostInvite)'), '收到連線邀請');
         await other.evaluate('acceptCohostInvite()');
         await waitFor(() => host.evaluate('cohostPeerConnection && cohostPeerConnection.connectionState === "connected"'), '雙主播連線');
         await expectViewer(viewer, '雙主播：兩邊鏡頭', view('camera', 'camera', 'none'));
+
+        await actions.mic(other);
+        await expectCohostAudio(host, '主持人 A 聽到 B 的麥克風', 'b-mic');
+        await expectViewer(viewer, 'A 的觀眾聽到 B 的麥克風', view('camera', 'camera', 'b-mic'));
+        await actions.screen(other);
+        await actions.tab(other);
+        await expectCohostAudio(host, '主持人 A 聽到 B 的麥克風、螢幕與分頁聲音', 'b-mic+b-screen+b-tab');
+        await expectViewer(viewer, 'A 的觀眾聽到 B 的全部聲音', view('screen', 'camera+camera', 'b-mic+b-screen+b-tab'));
+
         await actions.mic(host);
+        await actions.screen(host);
         await actions.tab(host);
+        await expectCohostAudio(other, '主持人 B 聽到 A 的全部聲音，且沒有自己的回音', 'mic+screen+tab');
+        await expectCohostAudio(host, '主持人 A 沒有自己的回音', 'b-mic+b-screen+b-tab');
+        const everything = 'mic+screen+tab+b-mic+b-screen+b-tab';
+        await expectViewer(viewer, 'A 的觀眾聽到雙方全部聲音', view('screen', 'camera+camera+screen', everything));
+        await expectViewer(otherViewer, 'B 的觀眾聽到雙方全部聲音', view('screen', 'camera+camera+screen', everything));
+
+        await actions.mic(other);
+        await expectCohostAudio(host, 'B 關麥克風後，B 的螢幕與分頁聲音仍在', 'b-screen+b-tab');
+        await actions.screen(host);
         await actions.screen(other);
-        await expectViewer(viewer, '對方分享螢幕', view('screen', 'camera+camera', 'mic+tab'));
-        await actions.screen(other);
-        await expectViewer(viewer, '對方停止螢幕', view('camera', 'camera', 'mic+tab'));
+        await expectViewer(viewer, '雙方停止螢幕', view('camera', 'camera', 'mic+tab+b-tab'));
         await actions.camera(other);
-        await expectViewer(viewer, '對方關閉鏡頭', view('camera', 'none', 'mic+tab'));
+        await expectViewer(viewer, '對方關閉鏡頭', view('camera', 'none', 'mic+tab+b-tab'));
         await actions.camera(other);
-        await expectViewer(viewer, '對方重新開啟鏡頭', view('camera', 'camera', 'mic+tab'));
+        await expectViewer(viewer, '對方重新開啟鏡頭', view('camera', 'camera', 'mic+tab+b-tab'));
         await host.evaluate('endCohost()');
-        await expectViewer(viewer, '結束雙主播後自己的來源不變', view('camera', 'none', 'mic+tab'));
+        await expectViewer(viewer, '結束雙主播後只剩自己的來源', view('camera', 'none', 'mic+tab'));
+        await expectViewer(otherViewer, '對方的觀眾也只剩對方的來源', view('camera', 'none', 'b-tab'));
         await other.close();
         return { host, viewer };
     }

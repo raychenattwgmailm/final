@@ -625,18 +625,21 @@ function stopMediaStream(stream) {
 }
 
 // ===== 音訊混音 =====
-const AUDIO_SOURCE_GAINS = { mic: 1.0, screen: 1.0, tab: 0.8 };
+const AUDIO_SOURCE_GAINS = { mic: 1.0, screen: 1.0, tab: 0.8, cohost: 1.0 };
 let audioMixer = null;
 
-// 取得混音器(第一次呼叫時建立)。整場直播只有一個混音器與一條輸出軌道，
-// 三個聲音來源只會改變「接進來的東西」，不會改變送給觀眾的軌道。
+// 取得混音器(第一次呼叫時建立)。整場直播只有一個混音器與兩條固定的輸出軌道，
+// 聲音來源只會改變「接進來的東西」，不會改變送出去的軌道。
+//   給觀眾     ：自己的麥克風 + 螢幕 + 分頁聲音 + 對方主播的聲音
+//   給對方主播 ：自己的麥克風 + 螢幕 + 分頁聲音 (不含對方的聲音，否則對方會聽到自己的回音)
 function getAudioMixer() {
     if (!audioMixer) {
         const AudioContext = window.AudioContext || window.webkitAudioContext;
         const context = new AudioContext();
         audioMixer = {
             context,
-            destination: context.createMediaStreamDestination(),
+            viewerOutput: context.createMediaStreamDestination(),
+            cohostOutput: context.createMediaStreamDestination(),
             inputs: new Map() // 來源名稱 -> { track, source, gain }
         };
         // 瀏覽器可能要求使用者先與頁面互動才允許 AudioContext 運作
@@ -651,15 +654,16 @@ function resumeAudioMixer() {
     }
 }
 
-// 讓混音器的輸入與三個聲音來源的現況一致，並回傳固定的輸出軌道
-function getMixedAudioTrack() {
+// 讓混音器的輸入與各聲音來源的現況一致，並回傳兩條固定的輸出軌道
+function getMixedAudioTracks() {
     const mixer = getAudioMixer();
     resumeAudioMixer();
 
     const tracks = {
         mic: getLiveTrack(currentMicStream, 'audio'),
         screen: getLiveTrack(currentScreenStream, 'audio'),
-        tab: getLiveTrack(tabAudioStream, 'audio')
+        tab: getLiveTrack(tabAudioStream, 'audio'),
+        cohost: getLiveTrack(cohostRemoteMediaStream, 'audio')
     };
 
     for (const [name, track] of Object.entries(tracks)) {
@@ -676,12 +680,18 @@ function getMixedAudioTrack() {
             const source = mixer.context.createMediaStreamSource(new MediaStream([track]));
             const gain = mixer.context.createGain();
             gain.gain.value = AUDIO_SOURCE_GAINS[name];
-            source.connect(gain).connect(mixer.destination);
+            source.connect(gain).connect(mixer.viewerOutput);
+            if (name !== 'cohost') {
+                gain.connect(mixer.cohostOutput);
+            }
             mixer.inputs.set(name, { track, source, gain });
         }
     }
 
-    return mixer.destination.stream.getAudioTracks()[0];
+    return {
+        viewer: mixer.viewerOutput.stream.getAudioTracks()[0],
+        cohost: mixer.cohostOutput.stream.getAudioTracks()[0]
+    };
 }
 
 const CAMERA_PIP_ONLY_EFFECTS = new Set(['bright', 'wrinkle']);
@@ -714,7 +724,7 @@ function clearCameraEffectState({ stopProcessor = false } = {}) {
 // 目前應該送出的軌道，由四個來源的狀態推導而來(沒有的來源為 null)
 function getOutputTracks() {
     return {
-        audio: getMixedAudioTrack(),
+        audio: getMixedAudioTracks().viewer,
         camera: isVideoEnabled ? getEffectiveCameraVideoTrack() : null,
         screen: getLiveTrack(currentScreenStream, 'video'),
         'cohost-camera': getCohostVideoTrack('cohost-camera'),
@@ -1486,6 +1496,7 @@ async function shareScreen() {
                 frameRate: SCREEN_SHARE_CONSTRAINTS.frameRate
             },
             audio: {
+                restrictOwnAudio: true, // 排除本頁播放的聲音(對方主播)，避免對方聽到回音
                 echoCancellation: true,
                 noiseSuppression: true,
                 sampleRate: 48000
@@ -3075,6 +3086,7 @@ async function captureTabWithAudio() {
                 mediaSource: 'tab'
             },
             audio: {
+                restrictOwnAudio: true, // 排除本頁播放的聲音(對方主播)，避免對方聽到回音
                 echoCancellation: false,
                 noiseSuppression: false,
                 autoGainControl: false,
@@ -3945,10 +3957,10 @@ async function restartCohostIce() {
     }
 }
 
-// 送給對方主播的軌道：自己的鏡頭、螢幕與麥克風
+// 送給對方主播的軌道：自己的鏡頭、螢幕與全部聲音(麥克風、螢幕、分頁)
 function getCohostOutputTracks() {
     return {
-        audio: getLiveTrack(currentMicStream, 'audio'),
+        audio: getMixedAudioTracks().cohost,
         'cohost-camera': isVideoEnabled ? getEffectiveCameraVideoTrack() : null,
         'cohost-screen': getLiveTrack(currentScreenStream, 'video')
     };
