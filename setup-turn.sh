@@ -173,7 +173,12 @@ systemctl is-active --quiet nginx && R=0 || R=1; report "nginx 執行中" $R
 relay_test() {
     local output
     output="$(timeout 60 turnutils_uclient -y -c -m 2 -n 20 -W "$SECRET" -u selftest "$@" 2>&1 || true)"
-    if grep -q 'Total lost packets 0 ' <<< "$output" && ! grep -q 'tot_recv_msgs=0' <<< "$(tail -5 <<< "$output")"; then
+    # 目的是確認路徑暢通；中繼之間使用 UDP，容許少量掉包
+    local sent received
+    sent="$(grep -oP 'tot_send_msgs=\K\d+' <<< "$output" | tail -1 || true)"
+    received="$(grep -oP 'tot_recv_msgs=\K\d+' <<< "$output" | tail -1 || true)"
+    if [[ "${sent:-0}" -gt 0 && $(( ${received:-0} * 100 )) -ge $(( sent * 90 )) ]]; then
+        echo "   收到 $received / $sent 個封包"
         return 0
     fi
     tail -8 <<< "$output"
