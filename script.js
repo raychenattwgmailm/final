@@ -17,9 +17,16 @@ let isScreenSharing = false;
 let screenShareStream = null;
 let isRestoringCamera = false;
 
-// 新增：獨立軌道管理
-let currentCameraStream = null; // 攝影機串流
-let currentScreenStream = null; // 螢幕分享串流
+// ===== 四個獨立的媒體來源 =====
+// 每個來源只由自己的開關函數修改，彼此不得互相停止或覆寫；
+// 修改後一律呼叫 updateLocalStreamComposition() 同步到預覽、觀眾與雙主播。
+//   鏡頭     currentCameraStream + isVideoEnabled     toggleVideo()
+//   麥克風   currentMicStream    + isAudioEnabled     toggleAudio()
+//   螢幕畫面 currentScreenStream + isScreenSharing    shareScreen()
+//   分頁聲音 tabAudioStream      + isTabAudioEnabled  toggleTabAudio()
+let currentCameraStream = null; // 攝影機串流 (僅視訊)
+let currentMicStream = null;    // 麥克風串流 (僅音訊)
+let currentScreenStream = null; // 螢幕分享串流 (視訊，可能含音訊)
 let processedCameraStream = null; // 套用特效後的攝影機串流 (僅視訊)
 let processedCameraTrack = null;  // 快速引用特效後的攝影機視訊軌
 let cameraEffectType = 'none';    // 目前套用在攝影機上的特效
@@ -228,9 +235,6 @@ function getBroadcasterId() {
 // 分頁音訊相關變數
 let tabAudioStream = null;
 let isTabAudioEnabled = false;
-let audioContext = null;
-let mixedAudioStream = null;
-let originalMicAudioTrack = null; // 🎵 保存原始麥克風音訊軌道
 
 // WebSocket 連接
 let streamingSocket = null;
@@ -417,7 +421,6 @@ async function initializeBroadcaster() {
     // 主持人進入後自動建立直播
     setTimeout(async () => {
         console.log('🔄 自動初始化並開始直播...');
-        await initializeStream();
         await startStream();
     }, 1000);
     
@@ -426,21 +429,6 @@ async function initializeBroadcaster() {
 
 // 主初始化
 document.addEventListener('DOMContentLoaded', initializeBroadcaster);
-
-// 確保音訊軌道正確啟用
-function ensureAudioTracksEnabled(stream) {
-    if (!stream) return;
-    
-    const audioTracks = stream.getAudioTracks();
-    audioTracks.forEach(track => {
-        if (track.readyState === 'live') {
-            track.enabled = isAudioEnabled;
-            console.log('音訊軌道狀態已同步:', track.id, '啟用:', track.enabled);
-        } else {
-            console.warn('音訊軌道狀態異常:', track.id, '狀態:', track.readyState);
-        }
-    });
-}
 
 // 檢查音訊輸出端支援
 function checkAudioOutputSupport() {
@@ -624,79 +612,88 @@ async function initializeDeviceSelectors(forceRefresh = false) {
     checkAudioOutputSupport();
 }
 
-// 音訊混音相關變數
-let audioMixingContext = null;
-let audioMixingDestination = null;
-let audioMixingSources = [];
+// ===== 來源共用工具 =====
+function getLiveTrack(stream, kind) {
+    if (!stream) return null;
+    return stream.getTracks().find(track => track.kind === kind && track.readyState === 'live') || null;
+}
 
-// 獲取混音後的音訊軌道
-function getMixedAudioTrack(streams) {
-    try {
-        // 初始化 AudioContext
-        if (!audioMixingContext) {
-            const AudioContext = window.AudioContext || window.webkitAudioContext;
-            audioMixingContext = new AudioContext();
-            audioMixingDestination = audioMixingContext.createMediaStreamDestination();
-        }
-
-        // 確保 Context 是活躍的
-        if (audioMixingContext.state === 'suspended') {
-            audioMixingContext.resume();
-        }
-
-        // 清除舊的來源連接
-        audioMixingSources.forEach(source => {
-            try { source.disconnect(); } catch (e) {}
-        });
-        audioMixingSources = [];
-
-        let hasAudio = false;
-
-        // 連接所有有效的音訊軌道
-        streams.forEach(stream => {
-            if (stream && stream.getAudioTracks().length > 0) {
-                stream.getAudioTracks().forEach(track => {
-                    if (track.readyState === 'live') {
-                        try {
-                            // 創建新的 MediaStream 只包含這個軌道，用於 SourceNode
-                            const sourceStream = new MediaStream([track]);
-                            const source = audioMixingContext.createMediaStreamSource(sourceStream);
-                            source.connect(audioMixingDestination);
-                            audioMixingSources.push(source);
-                            hasAudio = true;
-                        } catch (e) {
-                            console.warn('無法連接音訊軌道:', e);
-                        }
-                    }
-                });
-            }
-        });
-
-        if (hasAudio) {
-            return audioMixingDestination.stream.getAudioTracks()[0];
-        }
-        return null;
-    } catch (e) {
-        console.error('音訊混音失敗:', e);
-        return null;
+function stopMediaStream(stream) {
+    if (stream) {
+        stream.getTracks().forEach(track => track.stop());
     }
+}
+
+// ===== 音訊混音 =====
+const AUDIO_SOURCE_GAINS = { mic: 1.0, screen: 1.0, tab: 0.8 };
+let audioMixer = null;
+
+// 取得混音器(第一次呼叫時建立)。整場直播只有一個混音器與一條輸出軌道，
+// 三個聲音來源只會改變「接進來的東西」，不會改變送給觀眾的軌道。
+function getAudioMixer() {
+    if (!audioMixer) {
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+        const context = new AudioContext();
+        audioMixer = {
+            context,
+            destination: context.createMediaStreamDestination(),
+            inputs: new Map() // 來源名稱 -> { track, source, gain }
+        };
+        // 瀏覽器可能要求使用者先與頁面互動才允許 AudioContext 運作
+        document.addEventListener('click', resumeAudioMixer);
+    }
+    return audioMixer;
+}
+
+function resumeAudioMixer() {
+    if (audioMixer && audioMixer.context.state === 'suspended') {
+        audioMixer.context.resume().catch(error => console.warn('AudioContext 尚無法啟動:', error));
+    }
+}
+
+// 讓混音器的輸入與三個聲音來源的現況一致，並回傳固定的輸出軌道
+function getMixedAudioTrack() {
+    const mixer = getAudioMixer();
+    resumeAudioMixer();
+
+    const tracks = {
+        mic: getLiveTrack(currentMicStream, 'audio'),
+        screen: getLiveTrack(currentScreenStream, 'audio'),
+        tab: getLiveTrack(tabAudioStream, 'audio')
+    };
+
+    for (const [name, track] of Object.entries(tracks)) {
+        const current = mixer.inputs.get(name);
+        if ((current ? current.track : null) === track) {
+            continue;
+        }
+        if (current) {
+            current.source.disconnect();
+            current.gain.disconnect();
+            mixer.inputs.delete(name);
+        }
+        if (track) {
+            const source = mixer.context.createMediaStreamSource(new MediaStream([track]));
+            const gain = mixer.context.createGain();
+            gain.gain.value = AUDIO_SOURCE_GAINS[name];
+            source.connect(gain).connect(mixer.destination);
+            mixer.inputs.set(name, { track, source, gain });
+        }
+    }
+
+    return mixer.destination.stream.getAudioTracks()[0];
 }
 
 const CAMERA_PIP_ONLY_EFFECTS = new Set(['bright', 'wrinkle']);
 
 function getEffectiveCameraVideoTrack() {
-    if (processedCameraTrack && processedCameraTrack.readyState === 'live') {
-        processedCameraTrack.enabled = isVideoEnabled;
-        return processedCameraTrack;
+    const track = processedCameraTrack && processedCameraTrack.readyState === 'live'
+        ? processedCameraTrack
+        : getLiveTrack(currentCameraStream, 'video');
+    if (track) {
+        track.enabled = isVideoEnabled;
     }
-    if (currentCameraStream && currentCameraStream.active) {
-        const track = currentCameraStream.getVideoTracks()[0] || null;
-        if (track) {
-            track.enabled = isVideoEnabled;
-        }
-        return track;
-    }
-    return null;
+    return track;
 }
 
 function clearCameraEffectState({ stopProcessor = false } = {}) {
@@ -714,93 +711,96 @@ function clearCameraEffectState({ stopProcessor = false } = {}) {
     }
 }
 
-// 更新本地串流組合 (核心邏輯)
-async function updateLocalStreamComposition({ restartViewerConnections = false } = {}) {
-    console.log('🔄 更新本地串流組合...');
-    
-    const screenTrack = currentScreenStream && currentScreenStream.active
-        ? currentScreenStream.getVideoTracks().find(track => track.readyState === 'live')
-        : null;
-    const cameraTrack = isVideoEnabled ? getEffectiveCameraVideoTrack() : null;
-    const localScreenTrack = currentScreenStream?.getVideoTracks()[0] || null;
-    const mainTrack = localScreenTrack || cameraTrack;
-    const pipTrack = screenTrack && cameraTrack && screenTrack.id !== cameraTrack.id
-        ? cameraTrack
-        : null;
-    const cohostTracks = cohostRemoteMediaStream
-        ? cohostRemoteMediaStream.getVideoTracks().filter(track => track.readyState === 'live')
-        : [];
-    
-    // 3. 準備音訊軌道
-    let audioTracks = [];
-    
-    // 收集需要混音的串流 (攝影機 + 螢幕分享)
-    const streamsToMix = [];
-    if (currentCameraStream) streamsToMix.push(currentCameraStream);
-    if (currentScreenStream) streamsToMix.push(currentScreenStream);
-    
-    if (streamsToMix.length > 0) {
-        const mixedTrack = getMixedAudioTrack(streamsToMix);
-        if (mixedTrack) {
-            // 應用當前的靜音狀態
-            mixedTrack.enabled = isAudioEnabled;
-            audioTracks.push(mixedTrack);
-        }
-    }
-    
-    // 4. 組合新串流
-    const newStream = new MediaStream();
-    if (mainTrack && mainTrack.readyState === 'live') {
-        mainTrack.contentHint = screenTrack ? 'screen' : 'camera';
-        newStream.addTrack(mainTrack);
-    }
+// 目前應該送出的軌道，由四個來源的狀態推導而來(沒有的來源為 null)
+function getOutputTracks() {
+    return {
+        audio: getMixedAudioTrack(),
+        camera: isVideoEnabled ? getEffectiveCameraVideoTrack() : null,
+        screen: getLiveTrack(currentScreenStream, 'video'),
+        'cohost-camera': getCohostVideoTrack('cohost-camera'),
+        'cohost-screen': getCohostVideoTrack('cohost-screen')
+    };
+}
 
-    if (pipTrack && pipTrack.readyState === 'live') {
-        pipTrack.contentHint = 'camera-pip';
-        newStream.addTrack(pipTrack);
-    }
+// 取得對方主播目前啟用中的鏡頭或螢幕軌道
+function getCohostVideoTrack(role) {
+    if (!cohostRemoteMediaStream) return null;
+    return cohostRemoteMediaStream.getVideoTracks().find(track =>
+        track.readyState === 'live' && cohostRemoteVideoTrackRoleById.get(track.id) === role
+    ) || null;
+}
 
-    cohostTracks.forEach(track => {
-        newStream.addTrack(track);
-    });
-    
-    audioTracks.forEach(track => {
-        newStream.addTrack(track);
-    });
-    
-    // 5. 更新全局 localStream
-    localStream = newStream;
-    window.localStream = localStream;
-    
-    // 6. 更新 UI
-    updateLocalPreviewUI();
-    
-    // 7. 如果正在直播，更新連接
-    await updateCohostPeerConnectionTracks();
-    if (isStreaming && restartViewerConnections) {
-        restartViewerConnectionsForStreamChange();
-    } else if (isStreaming) {
+// 四個來源有任何變動後，唯一的同步入口：本地預覽、雙主播與所有觀眾。
+// 同步會依序執行；執行期間又有變動時，完成後會再以最新狀態同步一次。
+let outputSyncRequested = false;
+let outputSyncPromise = null;
+
+function updateLocalStreamComposition() {
+    outputSyncRequested = true;
+    if (!outputSyncPromise) {
+        outputSyncPromise = runOutputSync().finally(() => {
+            outputSyncPromise = null;
+        });
+    }
+    return outputSyncPromise;
+}
+
+async function runOutputSync() {
+    while (outputSyncRequested) {
+        outputSyncRequested = false;
+
+        const tracks = getOutputTracks();
+        localStream = new MediaStream([
+            tracks.screen,
+            tracks.camera,
+            tracks['cohost-screen'],
+            tracks['cohost-camera'],
+            tracks.audio
+        ].filter(Boolean));
+        window.localStream = localStream;
+
+        updateLocalPreviewUI();
+        await updateCohostPeerConnectionTracks();
         await updateAllPeerConnections();
     }
 }
 
-function restartViewerConnectionsForStreamChange() {
-    const viewerIds = Array.from(peerConnections.keys());
-    if (viewerIds.length === 0) {
-        return;
-    }
+// ===== 固定媒體通道 =====
+// 每條 WebRTC 連線在建立時就為每個來源保留一個通道，之後切換來源只需更換該通道的
+// 軌道(replaceTrack)，不必重新協商，也不會動到其他來源的通道。
+const VIEWER_SLOTS = ['audio', 'camera', 'screen', 'cohost-camera', 'cohost-screen'];
+const COHOST_SLOTS = ['audio', 'cohost-camera', 'cohost-screen'];
+const mediaSlots = new WeakMap(); // RTCPeerConnection -> Map(通道名稱 -> RTCRtpTransceiver)
 
-    for (const viewerId of viewerIds) {
-        closeBroadcasterPeerConnection(viewerId);
-        if (streamingSocket && streamingSocket.readyState === WebSocket.OPEN) {
-            streamingSocket.send(JSON.stringify({
-                type: 'stream_track_reset',
-                broadcasterId: getBroadcasterId(),
-                viewerId
-            }));
+function addMediaSlots(peerConnection, slotNames, direction, tracks) {
+    const stream = new MediaStream();
+    mediaSlots.set(peerConnection, new Map(slotNames.map(name => [
+        name,
+        peerConnection.addTransceiver(
+            tracks[name] || (name === 'audio' ? 'audio' : 'video'),
+            { direction, streams: [stream] }
+        )
+    ])));
+}
+
+async function syncMediaSlots(peerConnection, tracks) {
+    for (const [name, transceiver] of mediaSlots.get(peerConnection)) {
+        const track = tracks[name] || null;
+        if (transceiver.sender.track !== track) {
+            await transceiver.sender.replaceTrack(track);
         }
-        handleViewerJoin({ viewerId, restart: true });
     }
+}
+
+// mid -> 通道名稱；沒有畫面的通道標為 inactive，讓對方知道要收起該畫面
+function getVideoTrackRoles(peerConnection) {
+    const roles = {};
+    for (const [name, transceiver] of mediaSlots.get(peerConnection) || []) {
+        if (name !== 'audio' && transceiver.mid !== null) {
+            roles[transceiver.mid] = transceiver.sender.track ? name : 'inactive';
+        }
+    }
+    return roles;
 }
 
 // 更新本地預覽 UI
@@ -810,24 +810,17 @@ function updateLocalPreviewUI() {
     
     if (!localVideo) return;
     
-    const localScreenTrack = currentScreenStream?.getVideoTracks()[0] || null;
+    const localScreenTrack = getLiveTrack(currentScreenStream, 'video');
     const localCameraTrack = isVideoEnabled ? getEffectiveCameraVideoTrack() : null;
     const mainTrack = localScreenTrack || localCameraTrack;
-    const cohostVideoTracks = cohostRemoteMediaStream
-        ? cohostRemoteMediaStream.getVideoTracks().filter(track => track.readyState === 'live')
-        : [];
-    const getCohostTrackRole = track =>
-        cohostRemoteVideoTrackRoleById.get(track.id) || track.contentHint || '';
-    const cohostScreenTrack = cohostVideoTracks.find(track =>
-        ['cohost-screen', 'screen'].includes(getCohostTrackRole(track))
-    ) || null;
-    const cohostCameraTrack = cohostVideoTracks.find(track =>
-        ['cohost-camera', 'camera'].includes(getCohostTrackRole(track))
-    ) || null;
-    const cohostTrack = cohostScreenTrack || cohostCameraTrack || cohostVideoTracks[0] || null;
+    const cohostScreenTrack = getCohostVideoTrack('cohost-screen');
+    const cohostCameraTrack = getCohostVideoTrack('cohost-camera');
+    const cohostTrack = cohostScreenTrack || cohostCameraTrack;
     const cohostAudioTracks = cohostRemoteMediaStream
         ? cohostRemoteMediaStream.getAudioTracks().filter(track => track.readyState === 'live')
         : [];
+    // 對方關閉鏡頭時仍保留面板，才聽得到對方聲音、也才能掛斷
+    const cohostConnected = Boolean(cohostTrack) || cohostAudioTracks.length > 0;
     if (!mainTrack) {
         localVideo.srcObject = null;
         localVideo.style.display = 'none';
@@ -854,8 +847,8 @@ function updateLocalPreviewUI() {
     const cohostPipVideo = document.getElementById('cohostPipVideo');
     const cohostPipWrapper = document.getElementById('cohostPipWrapper');
     if (cohostVideo && cohostPanel) {
-        if (cohostTrack) {
-            const cohostPreviewTracks = [cohostTrack, ...cohostAudioTracks];
+        if (cohostConnected) {
+            const cohostPreviewTracks = [cohostTrack, ...cohostAudioTracks].filter(Boolean);
             const currentTrackIds = cohostVideo.srcObject?.getTracks().map(track => track.id) || [];
             const nextTrackIds = cohostPreviewTracks.map(track => track.id);
             if (currentTrackIds.length !== nextTrackIds.length ||
@@ -883,7 +876,7 @@ function updateLocalPreviewUI() {
 
     const videoContainer = localVideo.parentElement;
     if (videoContainer) {
-        videoContainer.classList.toggle('cohost-active', Boolean(cohostTrack));
+        videoContainer.classList.toggle('cohost-active', cohostConnected);
     }
 
     // 分享螢幕時，即使正在雙主播連線也保留本機攝影機畫中畫
@@ -952,70 +945,104 @@ function updateLocalPreviewUI() {
     }
 }
 
-// 初始化串流 (開播前設定)
+// 擷取攝影機。只會動到攝影機，不影響麥克風、螢幕與分頁聲音。
+let cameraCaptureId = 0;
+
+async function captureCamera() {
+    const captureId = ++cameraCaptureId;
+    clearCameraEffectState({ stopProcessor: true });
+    stopMediaStream(currentCameraStream);
+    currentCameraStream = null;
+
+    let stream;
+    try {
+        stream = await navigator.mediaDevices.getUserMedia({
+            video: getConstraints().video,
+            audio: false
+        });
+    } catch (error) {
+        if (captureId !== cameraCaptureId) return; // 已有較新的擷取要求
+        throw error;
+    }
+    if (captureId !== cameraCaptureId) {
+        stopMediaStream(stream);
+        return;
+    }
+
+    currentCameraStream = stream;
+    const track = stream.getVideoTracks()[0];
+    track.enabled = isVideoEnabled;
+    track.addEventListener('ended', () => {
+        if (currentCameraStream !== stream) return;
+        currentCameraStream = null;
+        isVideoEnabled = false;
+        updateVideoControlUI();
+        addMessage('系統', '⚠️ 攝影機已中斷');
+        updateLocalStreamComposition();
+    }, { once: true });
+}
+
+// 擷取麥克風。只會動到麥克風，不影響攝影機、螢幕與分頁聲音。
+let microphoneCaptureId = 0;
+
+async function captureMicrophone() {
+    const captureId = ++microphoneCaptureId;
+
+    let stream;
+    try {
+        stream = await navigator.mediaDevices.getUserMedia({
+            video: false,
+            audio: getConstraints().audio
+        });
+    } catch (error) {
+        if (captureId !== microphoneCaptureId) return; // 已有較新的擷取要求
+        throw error;
+    }
+    if (captureId !== microphoneCaptureId) {
+        stopMediaStream(stream);
+        return;
+    }
+
+    stopMediaStream(currentMicStream);
+    currentMicStream = stream;
+    const track = stream.getAudioTracks()[0];
+    track.enabled = isAudioEnabled;
+    track.addEventListener('ended', () => {
+        if (currentMicStream !== stream) return;
+        currentMicStream = null;
+        isAudioEnabled = false;
+        updateAudioControlUI();
+        addMessage('系統', '⚠️ 麥克風已中斷');
+        updateLocalStreamComposition();
+    }, { once: true });
+}
+
+// 初始化串流 (開播前設定)：攝影機與麥克風各自擷取，其中一個失敗不影響另一個
 async function initializeStream() {
     if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== 'function') {
         addMessage('系統', '❌ 此瀏覽器不支援攝影機與麥克風擷取');
         return;
     }
 
-    if (currentCameraStream) {
-        currentCameraStream.getTracks().forEach(track => track.stop());
+    if (!getLiveTrack(currentCameraStream, 'video')) {
+        try {
+            await captureCamera();
+        } catch (error) {
+            console.error('攝影機擷取失敗:', error);
+            addMessage('系統', `❌ 無法存取攝影機: ${error.name} - ${error.message}`);
+        }
     }
 
-    const constraints = getConstraints();
-    let videoStream = null;
-    let audioStream = null;
-    let videoError = null;
-    let audioError = null;
-
-    try {
-        videoStream = await navigator.mediaDevices.getUserMedia({
-            video: constraints.video,
-            audio: false
-        });
-    } catch (error) {
-        videoError = error;
-        console.error('攝影機擷取失敗:', error);
+    if (!getLiveTrack(currentMicStream, 'audio')) {
+        try {
+            await captureMicrophone();
+        } catch (error) {
+            console.error('麥克風擷取失敗:', error);
+            addMessage('系統', `❌ 無法存取麥克風: ${error.name} - ${error.message}`);
+        }
     }
 
-    try {
-        audioStream = await navigator.mediaDevices.getUserMedia({
-            video: false,
-            audio: constraints.audio
-        });
-    } catch (error) {
-        audioError = error;
-        console.error('麥克風擷取失敗:', error);
-    }
-
-    const capturedTracks = [
-        ...(videoStream ? videoStream.getTracks() : []),
-        ...(audioStream ? audioStream.getTracks() : [])
-    ];
-    currentCameraStream = capturedTracks.length > 0 ? new MediaStream(capturedTracks) : null;
-    if (currentCameraStream) {
-        currentCameraStream.getVideoTracks().forEach(track => {
-            track.enabled = isVideoEnabled;
-        });
-        currentCameraStream.getAudioTracks().forEach(track => {
-            track.enabled = isAudioEnabled;
-        });
-    }
-
-    if (videoError) {
-        addMessage('系統', `❌ 無法存取攝影機: ${videoError.name} - ${videoError.message}`);
-    } else {
-        console.log('✅ 攝影機擷取完成');
-    }
-
-    if (audioError) {
-        addMessage('系統', `❌ 無法存取麥克風: ${audioError.name} - ${audioError.message}`);
-    } else {
-        console.log('✅ 麥克風擷取完成');
-    }
-
-    await updateLocalStreamComposition({ restartViewerConnections: true });
+    await updateLocalStreamComposition();
 }
 
 // 開始直播
@@ -1033,31 +1060,14 @@ async function startStream() {
     
     isStartingStream = true;
     try {
-        // 確保 AudioContext 已啟動 (解決自動播放策略問題)
-        if (audioMixingContext && audioMixingContext.state === 'suspended') {
-            await audioMixingContext.resume();
-            console.log('🔊 AudioContext 已恢復');
-        }
-
+        // 開播時預設開啟攝影機；沒有攝影機時仍可開播，再分享麥克風、螢幕或分頁聲音
+        await initializeStream();
+        isVideoEnabled = Boolean(getLiveTrack(currentCameraStream, 'video'));
+        updateVideoControlUI();
+        await updateLocalStreamComposition();
         if (!isVideoEnabled) {
-            isVideoEnabled = true;
-            updateVideoControlUI();
+            addMessage('系統', '⚠️ 沒有可用的攝影機，觀眾暫時看不到畫面，可改用螢幕分享');
         }
-        const hasVideoSource = localStream &&
-            localStream.getVideoTracks().some(track => track.readyState === 'live' && track.enabled);
-        if (!hasVideoSource && !currentScreenStream) {
-            await initializeStream();
-        }
-
-        const hasLiveVideoTrack = localStream &&
-            localStream.getVideoTracks().some(track => track.readyState === 'live' && track.enabled);
-        if (!hasLiveVideoTrack) {
-            addMessage('系統', '❌ 無法開始直播：沒有可用的攝影機或螢幕分享畫面，請啟用視訊或選擇可用的畫面來源。');
-            return;
-        }
-        
-        // 確保音訊軌道正確啟用
-        ensureAudioTracksEnabled(localStream);
 
         console.log('直播流已啟動，YouTube音訊將通過系統音效混入');
 
@@ -1079,7 +1089,7 @@ async function startStream() {
                     
                     // 確保音訊播放
                     try {
-                        await localVideo.play();
+                        if (localVideo.srcObject) await localVideo.play();
                         console.log('音訊已開始播放');
                     } catch (playError) {
                         console.warn('自動播放失敗:', playError);
@@ -1095,7 +1105,7 @@ async function startStream() {
             
             // 確保音訊播放
             try {
-                await localVideo.play();
+                if (localVideo.srcObject) await localVideo.play();
                 console.log('音訊已開始播放');
             } catch (playError) {
                 console.warn('自動播放失敗:', playError);
@@ -1250,68 +1260,64 @@ function getQualitySettings(quality) {
 async function toggleVideo() {
     isVideoEnabled = !isVideoEnabled;
     updateVideoControlUI();
-    
+
+    if (isVideoEnabled && !getLiveTrack(currentCameraStream, 'video')) {
+        try {
+            await captureCamera();
+        } catch (error) {
+            console.error('攝影機擷取失敗:', error);
+            isVideoEnabled = false;
+            updateVideoControlUI();
+            addMessage('系統', `❌ 無法存取攝影機: ${error.name} - ${error.message}`);
+            return;
+        }
+    }
+
     addMessage('系統', isVideoEnabled ? '📹 攝影機已開啟' : '📹 攝影機已關閉');
-    
-    // 更新串流組合
-    await updateLocalStreamComposition({ restartViewerConnections: true });
+    await updateLocalStreamComposition();
 }
 
 // 切換音訊
 async function toggleAudio() {
     isAudioEnabled = !isAudioEnabled;
-    
-    // 更新所有相關串流的音訊軌道 (輸入源)
-    if (currentCameraStream) {
-        currentCameraStream.getAudioTracks().forEach(track => track.enabled = isAudioEnabled);
-    }
-    if (currentScreenStream) {
-        currentScreenStream.getAudioTracks().forEach(track => track.enabled = isAudioEnabled);
-    }
-    
-    // 更新混音後的輸出軌道 (如果存在)
-    if (localStream) {
-        localStream.getAudioTracks().forEach(track => track.enabled = isAudioEnabled);
-    }
-    
     updateAudioControlUI();
 
-    addMessage('系統', isAudioEnabled ? '🎤 音訊已開啟' : '🎤 音訊已關閉');
-    
-    // 如果正在直播，更新連接
-    if (isStreaming && localStream) {
-        // 確保軌道狀態已更新
-        localStream.getAudioTracks().forEach(track => track.enabled = isAudioEnabled);
+    if (isAudioEnabled && !getLiveTrack(currentMicStream, 'audio')) {
+        try {
+            await captureMicrophone();
+        } catch (error) {
+            console.error('麥克風擷取失敗:', error);
+            isAudioEnabled = false;
+            updateAudioControlUI();
+            addMessage('系統', `❌ 無法存取麥克風: ${error.name} - ${error.message}`);
+            return;
+        }
     }
+
+    // 只靜音麥克風本身；螢幕與分頁的聲音不受影響
+    const micTrack = getLiveTrack(currentMicStream, 'audio');
+    if (micTrack) {
+        micTrack.enabled = isAudioEnabled;
+    }
+
+    addMessage('系統', isAudioEnabled ? '🎤 麥克風已開啟' : '🎤 麥克風已關閉');
+    await updateLocalStreamComposition();
 }
 
 // 切換鏡頭
 async function switchCamera() {
+    currentFacingMode = currentFacingMode === 'user' ? 'environment' : 'user';
     try {
-        clearCameraEffectState({ stopProcessor: true });
-        currentFacingMode = currentFacingMode === 'user' ? 'environment' : 'user';
-        
-        // 停止舊的攝影機串流
-        if (currentCameraStream) {
-            currentCameraStream.getTracks().forEach(track => track.stop());
-        }
-
-        // 重新獲取攝影機
-        currentCameraStream = await navigator.mediaDevices.getUserMedia(getConstraints());
-        
-        // 確保音訊狀態同步
-        currentCameraStream.getAudioTracks().forEach(track => track.enabled = isAudioEnabled);
-        
-        // 更新串流組合
-        await updateLocalStreamComposition();
-
+        await captureCamera();
         const cameraType = currentFacingMode === 'user' ? '前鏡頭' : '後鏡頭';
         addMessage('系統', `🔄 已切換到${cameraType}`);
-        
     } catch (error) {
         console.error('切換鏡頭失敗:', error);
+        isVideoEnabled = false;
+        updateVideoControlUI();
         addMessage('系統', '❌ 鏡頭切換失敗');
     }
+    await updateLocalStreamComposition();
 }
 
 // 全局變數用於合成串流
@@ -1456,17 +1462,22 @@ async function applyScreenShareOptimizations(track) {
     }
 }
 
-async function shareScreen() {
-    try {
-        // 如果已經在分享，則停止
-        if (currentScreenStream) {
-            console.log('停止螢幕分享');
-            stopScreenShare();
-            return;
-        }
+let isSelectingScreen = false; // 選擇視窗開啟中，避免重複點擊開出第二個
 
-        // 獲取螢幕分享串流
-        const screenStream = await navigator.mediaDevices.getDisplayMedia({
+async function shareScreen() {
+    // 如果已經在分享，則停止
+    if (currentScreenStream) {
+        await stopScreenShare();
+        return;
+    }
+    if (isSelectingScreen) {
+        return;
+    }
+
+    isSelectingScreen = true;
+    let screenStream;
+    try {
+        screenStream = await navigator.mediaDevices.getDisplayMedia({
             video: {
                 displaySurface: 'window',
                 cursor: 'always',
@@ -1480,84 +1491,60 @@ async function shareScreen() {
                 sampleRate: 48000
             }
         });
-
-        // 設定為當前螢幕串流
-        currentScreenStream = screenStream;
-        isScreenSharing = true;
-        window.isScreenSharing = true;
-        window.screenShareStream = screenStream;
-
-        const screenTrack = screenStream.getVideoTracks()[0];
-        if (screenTrack) {
-            await applyScreenShareOptimizations(screenTrack);
-
-            // 監聽螢幕分享結束 (例如使用者點擊瀏覽器的停止分享按鈕)
-            screenTrack.addEventListener('ended', () => {
-                console.log('🖥️ 螢幕分享視訊軌道已結束');
-                stopScreenShare();
-            }, { once: true });
-        } else {
-            console.warn('⚠️ 螢幕分享未提供視訊軌道');
-        }
-
-        updateScreenControlUI();
-
-        addMessage('系統', '🖥️ 螢幕分享已開始');
-
-        // 更新串流組合
-        await updateLocalStreamComposition();
-
     } catch (error) {
         console.error('螢幕分享失敗:', error);
-        addMessage('系統', '❌ 螢幕分享失敗');
-        stopScreenShare();
+        addMessage('系統', error.name === 'NotAllowedError' ? '🖥️ 已取消螢幕分享' : '❌ 螢幕分享失敗');
+        return;
+    } finally {
+        isSelectingScreen = false;
     }
+
+    currentScreenStream = screenStream;
+    isScreenSharing = true;
+    window.isScreenSharing = true;
+    window.screenShareStream = screenStream;
+    updateScreenControlUI();
+
+    // 監聽螢幕分享結束 (例如使用者點擊瀏覽器的停止分享按鈕)
+    const screenTrack = screenStream.getVideoTracks()[0];
+    screenTrack.addEventListener('ended', () => {
+        if (currentScreenStream === screenStream) {
+            stopScreenShare();
+        }
+    }, { once: true });
+
+    await applyScreenShareOptimizations(screenTrack);
+    if (currentScreenStream === screenStream) {
+        addMessage('系統', '🖥️ 螢幕分享已開始');
+    }
+    await updateLocalStreamComposition();
 }
 
 // 停止螢幕分享的輔助函數
 async function stopScreenShare() {
-    if (currentScreenStream) {
-        currentScreenStream.getTracks().forEach(track => track.stop());
-        currentScreenStream = null;
-    }
-    
+    stopMediaStream(currentScreenStream);
+    currentScreenStream = null;
     isScreenSharing = false;
     window.isScreenSharing = false;
     window.screenShareStream = null;
-    
     updateScreenControlUI();
-    
     addMessage('系統', '🖥️ 螢幕分享已結束');
-    
-    // 更新串流組合 (回到黑畫面)
     await updateLocalStreamComposition();
 }
 
-
-
 // 切換畫質
 async function changeQuality() {
-    if (!isStreaming) {
-        currentQuality = document.getElementById('qualitySelect').value;
-        document.getElementById('currentQuality').textContent = currentQuality + 'p';
+    currentQuality = document.getElementById('qualitySelect').value;
+    document.getElementById('currentQuality').textContent = currentQuality + 'p';
+
+    // 畫質設定只套用在攝影機；尚未開啟時會在下次擷取時生效
+    const cameraTrack = getLiveTrack(currentCameraStream, 'video');
+    if (!cameraTrack) {
         return;
     }
-
     try {
-        currentQuality = document.getElementById('qualitySelect').value;
-        
-        // 保存當前的音訊軌道
-        const currentAudioTrack = localStream ? localStream.getAudioTracks()[0] : null;
-        
-        // 只重新配置視訊軌道
-        const videoTracks = localStream.getVideoTracks();
-        if (videoTracks.length > 0) {
-            const quality = getQualitySettings(currentQuality);
-            await videoTracks[0].applyConstraints(quality);
-            document.getElementById('currentQuality').textContent = currentQuality + 'p';
-            addMessage('系統', `📺 畫質已切換為 ${currentQuality}p，音訊保持不變`);
-        }
-
+        await cameraTrack.applyConstraints(getQualitySettings(currentQuality));
+        addMessage('系統', `📺 攝影機畫質已切換為 ${currentQuality}p`);
     } catch (error) {
         console.error('畫質切換失敗:', error);
         addMessage('系統', '❌ 畫質切換失敗');
@@ -1574,77 +1561,16 @@ async function switchVideoDevice() {
 
     rememberDeviceSelection('camera', cameraSelect.value);
 
-    // 即使未直播也允許切換預覽
-    // if (!isStreaming) return;
-
     try {
-        // 保存當前的音訊軌道
-        const currentAudioTrack = localStream ? localStream.getAudioTracks()[0] : null;
-        
-        // 只停止視訊軌道
-        if (localStream) {
-            const videoTracks = localStream.getVideoTracks();
-            videoTracks.forEach(track => track.stop());
-        }
-
-        const newStream = await navigator.mediaDevices.getUserMedia({
-            video: {
-                ...getQualitySettings(currentQuality),
-                deviceId: cameraSelect.value
-            },
-            audio: false
-        });
-
-        // 創建新的串流，包含新的視訊軌道和原有的音訊軌道
-        const combinedStream = new MediaStream();
-        
-        // 添加新的視訊軌道
-        newStream.getVideoTracks().forEach(track => {
-            combinedStream.addTrack(track);
-        });
-        
-        // 保持原有的音訊軌道
-        if (currentAudioTrack && currentAudioTrack.readyState === 'live') {
-            combinedStream.addTrack(currentAudioTrack);
-            console.log('保持原有音訊軌道，軌道ID:', currentAudioTrack.id);
-        }
-
-        // 更新本地串流
-        localStream = combinedStream;
-        const localVideo = document.getElementById('localVideo');
-        localVideo.srcObject = localStream;
-        
-        // 保持麥克風目前的開關狀態
-        const newAudioTracks2 = localStream.getAudioTracks();
-        newAudioTracks2.forEach(track => {
-            track.enabled = isAudioEnabled;
-            console.log('音訊軌道狀態已同步:', track.id, '啟用:', track.enabled);
-        });
-
-        // 重新設置音訊輸出端
-        if (currentAudioOutput && currentAudioOutput !== 'default') {
-            try {
-                const localVideo = document.getElementById('localVideo');
-                if (localVideo.setSinkId) {
-                    await localVideo.setSinkId(currentAudioOutput);
-                    console.log('已重新設置音訊輸出端:', currentAudioOutput);
-                }
-            } catch (error) {
-                console.warn('重新設置音訊輸出端失敗:', error);
-            }
-        }
-        
-        addMessage('系統', '📹 攝影機已切換，音訊保持不變');
-
-        // 更新所有觀眾的軌道
-        if (isStreaming) {
-            await updateAllPeerConnections();
-        }
-
+        await captureCamera();
+        addMessage('系統', '📹 攝影機已切換');
     } catch (error) {
         console.error('攝影機切換失敗:', error);
+        isVideoEnabled = false;
+        updateVideoControlUI();
         addMessage('系統', '❌ 攝影機切換失敗');
     }
+    await updateLocalStreamComposition();
 }
 
 // 檢查當前音訊輸出端狀態
@@ -1857,64 +1783,15 @@ async function switchAudioDevice() {
 
     rememberDeviceSelection('microphone', microphoneSelect.value);
 
-    // 即使未直播也允許切換預覽
-    // if (!isStreaming) return;
-
     try {
-        const newStream = await navigator.mediaDevices.getUserMedia({
-            video: false,
-            audio: {
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
-                deviceId: microphoneSelect.value
-            }
-        });
-
-        const newAudioTracks = newStream.getAudioTracks();
-        if (newAudioTracks.length === 0) {
-            throw new Error('未取得新的麥克風軌道');
-        }
-
-        if (!currentCameraStream) {
-            currentCameraStream = new MediaStream();
-        }
-        currentCameraStream.getAudioTracks().forEach(track => {
-            currentCameraStream.removeTrack(track);
-            track.stop();
-        });
-        newAudioTracks.forEach(track => {
-            track.enabled = isAudioEnabled;
-            currentCameraStream.addTrack(track);
-        });
-
-        await updateLocalStreamComposition();
-        updateAudioControlUI();
-
-        // 重新設置音訊輸出端
-        if (currentAudioOutput && currentAudioOutput !== 'default') {
-            try {
-                const localVideo = document.getElementById('localVideo');
-                if (localVideo.setSinkId) {
-                    await localVideo.setSinkId(currentAudioOutput);
-                    console.log('已重新設置音訊輸出端:', currentAudioOutput);
-                }
-            } catch (error) {
-                console.warn('重新設置音訊輸出端失敗:', error);
-            }
-        }
-        
-        addMessage('系統', '🎤 麥克風已切換，視訊保持不變');
-
-        // 更新所有觀眾的軌道
-        if (isStreaming) {
-            await updateAllPeerConnections();
-        }
-
+        await captureMicrophone();
+        addMessage('系統', '🎤 麥克風已切換');
     } catch (error) {
+        // 擷取失敗時仍保留原本的麥克風
         console.error('麥克風切換失敗:', error);
         addMessage('系統', '❌ 麥克風切換失敗');
     }
+    await updateLocalStreamComposition();
 }
 
 // 截圖功能
@@ -2572,6 +2449,8 @@ function handleServerMessage(data) {
     switch (data.type) {
         case 'broadcaster_joined':
             // addMessage('系統', '✅ 主播已成功加入直播間');
+            // 信令斷線期間的切換無法通知對方主播，重新連上後補送
+            sendCohostTrackRoles();
             break;
             
         case 'viewer_join':
@@ -2615,6 +2494,10 @@ function handleServerMessage(data) {
 
         case 'cohost_ice':
             handleCohostIce(data);
+            break;
+
+        case 'cohost_track_roles':
+            handleCohostTrackRoles(data);
             break;
 
         case 'cohost_restart_request':
@@ -2822,44 +2705,8 @@ function createPeerConnection(viewerId) {
         const peerSession = new LiveConnectionCore.PeerSession(peerConnection);
         peerSessions.set(viewerId, peerSession);
         
-        // 添加本地串流軌道
-        if (localStream) {
-            console.log('本地串流軌道數量:', localStream.getTracks().length);
-            
-            // 分別處理視訊和音訊軌道
-            const videoTracks = localStream.getVideoTracks();
-            const audioTracks = localStream.getAudioTracks();
-            
-            console.log(`視訊軌道: ${videoTracks.length}, 音訊軌道: ${audioTracks.length}`);
-            
-            // 添加視訊軌道
-            videoTracks.forEach((track, index) => {
-                try {
-                    const sender = peerConnection.addTrack(track, localStream);
-                    optimizeVideoSenderEncoding(sender, track, index);
-                    console.log(`✅ 已添加視訊軌道 ${index}:`, track.readyState, track.id);
-                } catch (error) {
-                    console.error(`❌ 添加視訊軌道 ${index} 失敗:`, error);
-                }
-            });
-            
-            // 添加音訊軌道
-            audioTracks.forEach((track, index) => {
-                try {
-                    const sender = peerConnection.addTrack(track, localStream);
-                    console.log(`✅ 已添加音訊軌道 ${index}:`, track.readyState, track.id);
-                } catch (error) {
-                    console.error(`❌ 添加音訊軌道 ${index} 失敗:`, error);
-                }
-            });
-            
-            // addMessage('系統', `📹 已為觀眾 ${viewerId.substr(-3)} 添加 ${videoTracks.length} 個視訊軌道和 ${audioTracks.length} 個音訊軌道`);
-            
-        } else {
-            console.error('❌ 本地串流不存在');
-            addMessage('系統', `❌ 無法為觀眾 ${viewerId.substr(-3)} 建立連接：本地串流不存在`);
-            return;
-        }
+        // 為每個來源建立固定通道，並放入目前的軌道
+        addMediaSlots(peerConnection, VIEWER_SLOTS, 'sendonly', getOutputTracks());
         
         // 處理 ICE 候選 - 增強 NAT 穿透診斷
         peerConnection.onicecandidate = function(event) {
@@ -3086,56 +2933,10 @@ function updateViewerCount(count) {
     document.getElementById('chatViewerCount').textContent = count;
 }
 
-function getVideoTrackRoles(peerConnection) {
-    const roles = {};
-    peerConnection.getTransceivers().forEach(transceiver => {
-        if (transceiver.receiver.track.kind !== 'video' || transceiver.mid === null) {
-            return;
-        }
-        roles[transceiver.mid] = transceiver.sender.track
-            ? getVideoTrackRoleForConnection(peerConnection, transceiver.sender.track)
-            : 'inactive';
-    });
-    return roles;
-}
-
-function getVideoTrackRoleForConnection(peerConnection, track) {
-    if (peerConnection === cohostPeerConnection) {
-        if (track === currentScreenStream?.getVideoTracks()[0]) return 'cohost-screen';
-        if (track === getEffectiveCameraVideoTrack()) return 'cohost-camera';
-    }
-
-    if (cohostRemoteMediaStream?.getVideoTracks().includes(track)) {
-        return cohostRemoteVideoTrackRoleById.get(track.id) || track.contentHint || 'cohost-camera';
-    }
-
-    if (localStream?.getVideoTracks().includes(track)) {
-        if (track === currentScreenStream?.getVideoTracks()[0]) return 'screen';
-        if (track === getEffectiveCameraVideoTrack()) {
-            return currentScreenStream ? 'camera-pip' : 'camera';
-        }
-    }
-
-    return track.contentHint || 'camera';
-}
-
 // 更新所有 WebRTC 連接的軌道
 async function updateAllPeerConnections() {
-    if (!localStream) return;
-    
-    try {
-        addMessage('系統', '🔄 正在更新所有觀眾的視訊軌道...');
-        
-        const viewerIds = Array.from(peerConnections.keys());
-        
-        for (const viewerId of viewerIds) {
-            await updatePeerConnectionTracks(viewerId);
-        }
-        
-        addMessage('系統', '✅ 所有觀眾的視訊軌道已更新');
-    } catch (error) {
-        console.error('更新 WebRTC 連接失敗:', error);
-        addMessage('系統', '❌ 更新視訊軌道失敗');
+    for (const viewerId of Array.from(peerConnections.keys())) {
+        await updatePeerConnectionTracks(viewerId);
     }
 }
 
@@ -3143,146 +2944,26 @@ async function updateAllPeerConnections() {
 async function updatePeerConnectionTracks(viewerId) {
     const peerConnection = peerConnections.get(viewerId);
     const peerSession = peerSessions.get(viewerId);
-    if (!peerConnection || !peerSession || !localStream) return;
-    
+    if (!peerConnection || !peerSession) return;
+
     try {
-        console.log('正在更新觀眾', viewerId, '的軌道...');
-        
-        // 獲取當前軌道
-        const currentTracks = localStream.getTracks();
-        const currentSenders = peerConnection.getSenders();
-        
-        // 檢查是否需要更新軌道
-        let needsUpdate = false;
-        
-        // 檢查軌道數量是否匹配
-        if (currentTracks.length !== currentSenders.length) {
-            needsUpdate = true;
-        } else {
-            // 檢查軌道內容是否匹配
-            for (let i = 0; i < currentTracks.length; i++) {
-                if (currentSenders[i] && currentSenders[i].track) {
-                    if (currentSenders[i].track.id !== currentTracks[i].id) {
-                        needsUpdate = true;
-                        break;
-                    }
-                } else {
-                    needsUpdate = true;
-                    break;
-                }
-            }
-        }
-        
-        if (!needsUpdate) {
-            console.log('觀眾', viewerId, '的軌道已是最新，無需更新');
-            return;
-        }
-        
-        // 智能軌道更新：只更新變化的軌道，保持音訊軌道
-        const audioTracks = currentTracks.filter(track => track.kind === 'audio');
-        const videoTracks = currentTracks.filter(track => track.kind === 'video');
-        
-        // 找到現有的軌道發送器
-        const existingAudioSenders = currentSenders.filter(sender => 
-            sender.track && sender.track.kind === 'audio'
-        );
-        const existingVideoSenders = currentSenders.filter(sender => 
-            sender.track && sender.track.kind === 'video'
-        );
-        
-        const getTrackRole = track => track.kind === 'video'
-            ? getVideoTrackRoleForConnection(peerConnection, track)
-            : 'audio';
-        const usedVideoSenderIds = new Set();
-        let needsRenegotiation = false;
+        const previousRoles = JSON.stringify(getVideoTrackRoles(peerConnection));
+        await syncMediaSlots(peerConnection, getOutputTracks());
 
-        for (let i = 0; i < videoTracks.length; i++) {
-            const newTrack = videoTracks[i];
-            const role = getTrackRole(newTrack);
-            const sender = existingVideoSenders.find(candidate =>
-                !usedVideoSenderIds.has(candidate) &&
-                getTrackRole(candidate.track) === role
-            );
-            if (sender) {
-                usedVideoSenderIds.add(sender);
-                if (sender.track.id !== newTrack.id) {
-                    await sender.replaceTrack(newTrack);
-                    console.log(`已替換視訊軌道 ${i}，軌道ID:`, newTrack.id);
-                }
-            } else {
-                peerConnection.addTrack(newTrack, localStream);
-                needsRenegotiation = true;
-                console.log(`已添加新視訊軌道 ${i}，軌道ID:`, newTrack.id);
-            }
+        const videoTrackRoles = getVideoTrackRoles(peerConnection);
+        if (JSON.stringify(videoTrackRoles) !== previousRoles) {
+            sendStreamingMessage({
+                type: 'video_track_roles',
+                viewerId,
+                videoTrackRoles,
+                connectionId: peerSession.connectionId
+            });
         }
-
-        for (const sender of existingVideoSenders) {
-            if (!usedVideoSenderIds.has(sender) && sender.track) {
-                await sender.replaceTrack(null);
-                console.log('已移除未使用的視訊軌道發送器');
-            }
-        }
-        
-        // 處理音訊軌道 (通常只有一個，但為了完整性也做類似處理)
-        for (let i = 0; i < audioTracks.length; i++) {
-            const newTrack = audioTracks[i];
-            if (i < existingAudioSenders.length) {
-                const sender = existingAudioSenders[i];
-                if (sender.track.id !== newTrack.id) {
-                    await sender.replaceTrack(newTrack);
-                    console.log(`已替換音訊軌道 ${i}，軌道ID:`, newTrack.id);
-                }
-            } else {
-                peerConnection.addTrack(newTrack, localStream);
-                needsRenegotiation = true;
-                console.log(`已添加新音訊軌道 ${i}，軌道ID:`, newTrack.id);
-            }
-        }
-        
-        // 移除多餘的音訊發送器
-        if (existingAudioSenders.length > audioTracks.length) {
-            for (let i = audioTracks.length; i < existingAudioSenders.length; i++) {
-                peerConnection.removeTrack(existingAudioSenders[i]);
-                needsRenegotiation = true;
-                console.log(`已移除多餘音訊軌道發送器 ${i}`);
-            }
-        }
-
-        if (!needsRenegotiation) {
-            console.log('觀眾', viewerId, '軌道已原地替換，無需重新協商');
-            return;
-        }
-        
-        // 重新協商連接
-        try {
-            const offer = await peerSession.createLocalDescription('offer');
-            if (!offer) {
-                return;
-            }
-            
-            // 發送新的 offer 給觀眾
-            if (streamingSocket && streamingSocket.readyState === WebSocket.OPEN) {
-                const offerMessage = {
-                    type: 'offer',
-                    offer: offer,
-                    videoTrackRoles: getVideoTrackRoles(peerConnection),
-                    broadcasterId: getBroadcasterId(),
-                    viewerId: viewerId,
-                    connectionId: peerSession.connectionId
-                };
-                console.log('發送更新後的 offer 給觀眾:', viewerId);
-                streamingSocket.send(JSON.stringify(offerMessage));
-            } else {
-                throw new Error('信令連線未開啟，無法重新協商媒體軌道');
-            }
-            
-            console.log('已更新觀眾', viewerId, '的軌道並重新協商');
-        } catch (error) {
-            console.error('重新協商失敗:', error);
-        }
-        
     } catch (error) {
-        console.error('更新軌道失敗:', error);
+        // 連線可能在同步途中關閉，屬於正常情況
+        if (!peerSession.closed) {
+            console.error(`更新觀眾 ${viewerId} 的軌道失敗:`, error);
+        }
     }
 }
 
@@ -3433,237 +3114,53 @@ async function captureTabWithAudio() {
     }
 }
 
-// 創建混音音訊流
-async function createMixedStream(tabStream) {
-    try {
-        console.log('開始創建混音音訊流...');
-        
-        // 關閉之前的音訊上下文
-        if (audioContext && audioContext.state !== 'closed') {
-            await audioContext.close();
-        }
-        
-        // 創建新的音訊上下文
-        audioContext = new (window.AudioContext || window.webkitAudioContext)();
-        const destination = audioContext.createMediaStreamDestination();
-        
-        let hasAudio = false;
-        
-        // 處理分頁音訊（背景音樂）
-        if (tabStream) {
-            const tabAudioTracks = tabStream.getAudioTracks();
-            if (tabAudioTracks.length > 0) {
-                const tabSource = audioContext.createMediaStreamSource(tabStream);
-                const tabGain = audioContext.createGain();
-                tabGain.gain.value = 0.8; // 設置背景音樂音量
-                tabSource.connect(tabGain);
-                tabGain.connect(destination);
-                hasAudio = true;
-                
-                console.log('分頁音訊已連接到混音器，音量設為 80%');
-                addMessage('系統', '🎵 背景音樂已加入直播串流');
-            }
-        }
-        
-        // 處理麥克風音訊
-        if (localStream) {
-            const audioTracks = localStream.getAudioTracks();
-            if (audioTracks.length > 0) {
-                const micStream = new MediaStream(audioTracks);
-                const micSource = audioContext.createMediaStreamSource(micStream);
-                const micGain = audioContext.createGain();
-                micGain.gain.value = 1.0; // 保持麥克風原音量
-                micSource.connect(micGain);
-                micGain.connect(destination);
-                hasAudio = true;
-                
-                console.log('麥克風音訊已連接到混音器');
-                addMessage('系統', '🎤 麥克風音訊已加入混音');
-            }
-        }
-        
-        if (!hasAudio) {
-            console.warn('沒有可用的音訊源');
-            addMessage('系統', '⚠️ 沒有檢測到音訊源');
-            return null;
-        }
-        
-        console.log('混音音訊流創建成功');
-        addMessage('系統', '✅ 音訊混音完成，觀眾現在可以同時聽到您的聲音和背景音樂');
-        return destination.stream;
-    } catch (error) {
-        console.error('創建混音音訊流失敗:', error);
-        addMessage('系統', '❌ 音訊混音失敗: ' + error.message);
-        return null;
-    }
-}
-
-// 更新WebRTC連接中的音訊軌道
-async function updateAudioTracks(newAudioStream) {
-    try {
-        console.log('更新WebRTC音訊軌道...');
-        
-        const audioTracks = newAudioStream.getAudioTracks();
-        if (audioTracks.length === 0) {
-            console.warn('新音訊流沒有音訊軌道');
-            return;
-        }
-        
-        const newAudioTrack = audioTracks[0];
-        
-        // 🎵 關鍵修復：更新 localStream 的音訊軌道
-        // 這樣當觀眾重整後重新加入時，會收到混音後的音訊
-        if (localStream) {
-            // 保存原始麥克風音訊軌道(只在第一次啟用分頁音訊時保存)
-            if (!originalMicAudioTrack && !isTabAudioEnabled) {
-                const oldAudioTracks = localStream.getAudioTracks();
-                if (oldAudioTracks.length > 0) {
-                    originalMicAudioTrack = oldAudioTracks[0];
-                    console.log('✅ 已保存原始麥克風音訊軌道:', originalMicAudioTrack.id);
-                }
-            }
-            
-            // 移除舊的音訊軌道
-            const oldAudioTracks = localStream.getAudioTracks();
-            oldAudioTracks.forEach(track => {
-                localStream.removeTrack(track);
-                console.log('已從 localStream 移除舊音訊軌道:', track.id);
-            });
-            
-            // 添加新的音訊軌道(混音或原始)
-            localStream.addTrack(newAudioTrack);
-            console.log('✅ 已將音訊軌道添加到 localStream:', newAudioTrack.id);
-        }
-        
-        // 更新所有觀眾的WebRTC連接
-        for (const [viewerId, peerConnection] of peerConnections) {
-            try {
-                // 找到現有的音訊發送器
-                const audioSender = peerConnection.getSenders().find(sender => 
-                    sender.track && sender.track.kind === 'audio'
-                );
-                
-                if (audioSender) {
-                    // 替換音訊軌道
-                    await audioSender.replaceTrack(newAudioTrack);
-                    console.log(`已為觀眾 ${viewerId} 更新音訊軌道`);
-                } else {
-                    // 添加新的音訊軌道
-                    peerConnection.addTrack(newAudioTrack, newAudioStream);
-                    console.log(`已為觀眾 ${viewerId} 添加音訊軌道`);
-                }
-            } catch (error) {
-                console.error(`更新觀眾 ${viewerId} 的音訊軌道失敗:`, error);
-            }
-        }
-        
-        addMessage('系統', '🔄 音訊軌道已更新給所有觀眾');
-    } catch (error) {
-        console.error('更新音訊軌道失敗:', error);
-        addMessage('系統', '❌ 音訊軌道更新失敗');
-    }
-}
-
 // 切換分頁音訊功能
+let isSelectingTabAudio = false; // 選擇視窗開啟中，避免重複點擊開出第二個
+
 async function toggleTabAudio() {
-    const tabAudioBtn = document.getElementById('tabAudioBtn');
-    
-    if (!tabAudioBtn) {
-        console.error('找不到分頁音訊按鈕');
+    if (tabAudioStream) {
+        await stopTabAudio();
         return;
     }
-    
-    if (!isTabAudioEnabled) {
-        // 啟用分頁音訊
-        try {
-            // 檢查是否正在直播
-            if (!isStreaming) {
-                addMessage('系統', '⚠️ 請先開始直播再啟用背景音樂分享');
-                return;
-            }
-            
-            addMessage('系統', '📻 準備啟用背景音樂分享...');
-            tabAudioStream = await captureTabWithAudio();
-            
-            if (tabAudioStream) {
-                isTabAudioEnabled = true;
-                updateTabAudioControlUI();
-                
-                // 創建混音音訊流
-                mixedAudioStream = await createMixedStream(tabAudioStream);
-                
-                if (mixedAudioStream && isStreaming) {
-                    // 更新WebRTC連接中的音訊軌道
-                    await updateAudioTracks(mixedAudioStream);
-                    addMessage('系統', '🎉 背景音樂分享已成功啟用！觀眾現在可以聽到音樂了');
-                    
-                    // 🎵 發送分頁音訊啟用狀態
-                    if (window.tabAudioReconnectManager) {
-                        window.tabAudioReconnectManager.toggleTabAudio(true, 'tab');
-                    }
-                } else {
-                    throw new Error('混音音訊流創建失敗');
-                }
-            } else {
-                throw new Error('無法捕獲分頁音訊');
-            }
-        } catch (error) {
-            console.error('啟用分頁音訊失敗:', error);
-            addMessage('系統', '❌ 啟用背景音樂分享失敗: ' + error.message);
-            
-            // 重置狀態
-            isTabAudioEnabled = false;
-            if (tabAudioStream) {
-                tabAudioStream.getTracks().forEach(track => track.stop());
-                tabAudioStream = null;
-            }
-            updateTabAudioControlUI();
+    if (isSelectingTabAudio) {
+        return;
+    }
+
+    isSelectingTabAudio = true;
+    const stream = await captureTabWithAudio();
+    isSelectingTabAudio = false;
+    if (!stream) {
+        return; // 失敗原因已由 captureTabWithAudio 顯示
+    }
+
+    tabAudioStream = stream;
+    isTabAudioEnabled = true;
+    updateTabAudioControlUI();
+
+    // 使用者按下瀏覽器的「停止共用」或關閉該分頁
+    stream.getAudioTracks()[0].addEventListener('ended', () => {
+        if (tabAudioStream === stream) {
+            stopTabAudio();
         }
-    } else {
-        // 停用分頁音訊
-        try {
-            addMessage('系統', '🔇 正在停用背景音樂分享...');
-            
-            if (tabAudioStream) {
-                tabAudioStream.getTracks().forEach(track => track.stop());
-                tabAudioStream = null;
-            }
-            
-            if (audioContext && audioContext.state !== 'closed') {
-                await audioContext.close();
-                audioContext = null;
-            }
-            
-            if (mixedAudioStream) {
-                mixedAudioStream.getTracks().forEach(track => track.stop());
-                mixedAudioStream = null;
-            }
-            
-            isTabAudioEnabled = false;
-            updateTabAudioControlUI();
-            
-            // 🎵 恢復到原始麥克風音訊
-            if (originalMicAudioTrack && isStreaming) {
-                console.log('🔄 恢復原始麥克風音訊軌道:', originalMicAudioTrack.id);
-                
-                // 創建包含原始麥克風音訊的流
-                const originalMicStream = new MediaStream([originalMicAudioTrack]);
-                await updateAudioTracks(originalMicStream);
-                
-                addMessage('系統', '✅ 背景音樂分享已停用，恢復為純麥克風音訊');
-            } else {
-                console.warn('⚠️ 找不到原始麥克風音訊軌道');
-                addMessage('系統', '⚠️ 無法恢復原始音訊，請重新啟動攝影機');
-            }
-            
-            // 🎵 發送分頁音訊停用狀態
-            if (window.tabAudioReconnectManager) {
-                window.tabAudioReconnectManager.toggleTabAudio(false, 'tab');
-            }
-        } catch (error) {
-            console.error('停用分頁音訊失敗:', error);
-            addMessage('系統', '❌ 停用背景音樂分享時發生錯誤: ' + error.message);
-        }
+    }, { once: true });
+
+    await updateLocalStreamComposition();
+    notifyTabAudioState();
+}
+
+async function stopTabAudio() {
+    stopMediaStream(tabAudioStream);
+    tabAudioStream = null;
+    isTabAudioEnabled = false;
+    updateTabAudioControlUI();
+    await updateLocalStreamComposition();
+    addMessage('系統', '🔇 背景音樂分享已停用');
+    notifyTabAudioState();
+}
+
+function notifyTabAudioState() {
+    if (window.tabAudioReconnectManager) {
+        window.tabAudioReconnectManager.toggleTabAudio(isTabAudioEnabled, 'tab');
     }
 }
 
@@ -4156,7 +3653,6 @@ function handleGiftMessage(data) {
 
 let cohostPeerConnection = null;
 let cohostPeerSession = null;
-let cohostLocalMediaStream = null;
 let cohostRemoteMediaStream = null;
 let cohostRemoteBroadcasterId = null;
 let cohostRemoteVideoTrackId = null;
@@ -4259,27 +3755,6 @@ function createCohostPeerConnection(remoteBroadcasterId, connectionId) {
     const activeRemoteBroadcasterId = cohostRemoteBroadcasterId;
     cohostRestartInProgress = false;
     cohostRestartAttempts = 0;
-    cohostLocalMediaStream = new MediaStream();
-
-    const cohostSourceTracks = [];
-    const cohostScreenTrack = currentScreenStream?.getVideoTracks()[0] || null;
-    if (cohostScreenTrack) {
-        cohostScreenTrack.contentHint = 'cohost-screen';
-        cohostSourceTracks.push(cohostScreenTrack);
-    }
-    const cameraTrack = isVideoEnabled ? getEffectiveCameraVideoTrack() : null;
-    if (cameraTrack) {
-        cameraTrack.contentHint = 'cohost-camera';
-        cohostSourceTracks.push(cameraTrack);
-    }
-    const cohostAudioTrack = currentCameraStream?.getAudioTracks()[0] || null;
-    if (cohostAudioTrack) {
-        cohostSourceTracks.push(cohostAudioTrack);
-    }
-    cohostSourceTracks.forEach(track => {
-        cohostPeerConnection.addTrack(track, cohostLocalMediaStream);
-    });
-
     cohostRemoteMediaStream = new MediaStream();
     cohostRemoteVideoTrackRoleById = new Map();
     cohostPeerConnection.ontrack = event => {
@@ -4288,21 +3763,18 @@ function createCohostPeerConnection(remoteBroadcasterId, connectionId) {
             activePeerSession.closed) {
             return;
         }
-        const remoteVideo = document.getElementById('cohostVideo');
-        const panel = document.getElementById('cohostVideoPanel');
-        const container = document.querySelector('.video-container');
-        if (remoteVideo && event.track) {
+        if (event.track) {
             if (!cohostRemoteMediaStream.getTracks().some(track => track.id === event.track.id)) {
                 cohostRemoteMediaStream.addTrack(event.track);
             }
             if (event.track.kind === 'video') {
                 cohostRemoteVideoTrackId = event.track.id;
                 const mid = event.transceiver && event.transceiver.mid;
-                const role = (mid !== null && mid !== undefined &&
-                    cohostRemoteVideoRoles[mid]) || event.track.contentHint || 'cohost-camera';
-                cohostRemoteVideoTrackRoleById.set(event.track.id, role);
+                const role = cohostRemoteVideoRoles[mid];
+                if (role && role !== 'inactive') {
+                    cohostRemoteVideoTrackRoleById.set(event.track.id, role);
+                }
             }
-            remoteVideo.srcObject = cohostRemoteMediaStream;
             event.track.addEventListener('ended', () => {
                 if (cohostRemoteMediaStream) {
                     cohostRemoteMediaStream.removeTrack(event.track);
@@ -4314,10 +3786,7 @@ function createCohostPeerConnection(remoteBroadcasterId, connectionId) {
                 }
             }, { once: true });
         }
-        if (panel) panel.style.display = 'block';
-        if (container) container.classList.add('cohost-active');
         updateLocalStreamComposition();
-        addMessage('系統', '雙主播視訊已連線');
     };
 
     cohostPeerConnection.onicecandidate = event => {
@@ -4348,6 +3817,7 @@ function createCohostPeerConnection(remoteBroadcasterId, connectionId) {
             clearCohostRecoveryTimers();
             cohostRestartInProgress = false;
             cohostRestartAttempts = 0;
+            addMessage('系統', '雙主播視訊已連線');
         } else if (state === 'disconnected' || state === 'failed') {
             scheduleCohostRecovery(state === 'failed' ? 1000 : COHOST_RECOVERY_DELAY_MS);
         }
@@ -4475,81 +3945,74 @@ async function restartCohostIce() {
     }
 }
 
+// 送給對方主播的軌道：自己的鏡頭、螢幕與麥克風
+function getCohostOutputTracks() {
+    return {
+        audio: getLiveTrack(currentMicStream, 'audio'),
+        'cohost-camera': isVideoEnabled ? getEffectiveCameraVideoTrack() : null,
+        'cohost-screen': getLiveTrack(currentScreenStream, 'video')
+    };
+}
+
 async function updateCohostPeerConnectionTracks() {
     const peerConnection = cohostPeerConnection;
-    if (!peerConnection || !localStream || peerConnection.signalingState === 'closed') {
+    const peerSession = cohostPeerSession;
+    // 受邀方在處理完 offer 後才會取得通道，屆時會直接套用最新的軌道
+    if (!peerConnection || !peerSession || peerSession.closed || !mediaSlots.has(peerConnection)) {
         return;
     }
 
     try {
-        const localOutputTracks = [];
-        const sourceScreenTrack = currentScreenStream?.getVideoTracks()[0] || null;
-        if (sourceScreenTrack) {
-            sourceScreenTrack.contentHint = 'cohost-screen';
-            localOutputTracks.push(sourceScreenTrack);
-        }
-        const sourceCameraTrack = getEffectiveCameraVideoTrack();
-        if (sourceCameraTrack) {
-            sourceCameraTrack.contentHint = 'cohost-camera';
-            localOutputTracks.push(sourceCameraTrack);
-        }
-        const sourceAudioTracks = currentCameraStream?.getAudioTracks() || [];
-        localOutputTracks.push(...sourceAudioTracks);
-        const senderKinds = new Map(
-            peerConnection.getTransceivers().map(transceiver => [
-                transceiver.sender,
-                transceiver.receiver.track.kind
-            ])
-        );
-        let needsRenegotiation = false;
-
-        for (const kind of ['video', 'audio']) {
-            const tracks = localOutputTracks.filter(track => track.kind === kind);
-            const senders = peerConnection.getSenders().filter(sender =>
-                (sender.track?.kind || senderKinds.get(sender)) === kind
-            );
-
-            for (let index = 0; index < tracks.length; index++) {
-                if (senders[index]) {
-                    if (senders[index].track !== tracks[index]) {
-                        await senders[index].replaceTrack(tracks[index]);
-                    }
-                } else {
-                    peerConnection.addTrack(tracks[index], cohostLocalMediaStream || localStream);
-                    needsRenegotiation = true;
-                }
-            }
-
-            for (let index = tracks.length; index < senders.length; index++) {
-                if (senders[index].track) {
-                    await senders[index].replaceTrack(null);
-                }
-            }
-        }
-
-        if (needsRenegotiation) {
-            const offer = await cohostPeerSession.createLocalDescription('offer');
-            if (!offer) return;
-            if (!sendCohostMessage({
-                type: 'cohost_offer',
-                fromBroadcasterId: getBroadcasterId(),
-                toBroadcasterId: cohostRemoteBroadcasterId,
-                offer,
-                videoTrackRoles: getVideoTrackRoles(peerConnection),
-                connectionId: cohostPeerSession.connectionId
-            })) {
-                throw new Error('雙主播重新協商訊息傳送失敗');
-            }
+        const previousRoles = JSON.stringify(getVideoTrackRoles(peerConnection));
+        await syncMediaSlots(peerConnection, getCohostOutputTracks());
+        if (JSON.stringify(getVideoTrackRoles(peerConnection)) !== previousRoles) {
+            sendCohostTrackRoles();
         }
     } catch (error) {
-        console.error('更新雙主播視訊軌道失敗:', error);
-        addMessage('系統', '雙主播視訊軌道更新失敗');
+        if (!peerSession.closed) {
+            console.error('更新雙主播視訊軌道失敗:', error);
+            addMessage('系統', '雙主播視訊軌道更新失敗');
+        }
     }
+}
+
+function sendCohostTrackRoles() {
+    if (!cohostPeerConnection || !cohostPeerSession) return;
+    sendStreamingMessage({
+        type: 'cohost_track_roles',
+        fromBroadcasterId: getBroadcasterId(),
+        toBroadcasterId: cohostRemoteBroadcasterId,
+        videoTrackRoles: getVideoTrackRoles(cohostPeerConnection),
+        connectionId: cohostPeerSession.connectionId
+    });
+}
+
+function handleCohostTrackRoles(data) {
+    if (!cohostPeerConnection || !cohostPeerSession ||
+        String(data.fromBroadcasterId) !== String(cohostRemoteBroadcasterId) ||
+        !cohostPeerSession.matchesConnection(data.connectionId)) {
+        return;
+    }
+    cohostRemoteVideoRoles = data.videoTrackRoles || {};
+    syncCohostRemoteVideoTrackRoles(cohostPeerConnection);
+    updateLocalStreamComposition();
+}
+
+// 受邀方：依照邀請方建立通道的順序認領，並放入自己的軌道
+async function claimCohostSlots(peerConnection) {
+    const transceivers = peerConnection.getTransceivers();
+    const slots = new Map(COHOST_SLOTS.map((name, index) => [name, transceivers[index]]));
+    for (const transceiver of slots.values()) {
+        transceiver.direction = 'sendrecv';
+    }
+    mediaSlots.set(peerConnection, slots);
+    await syncMediaSlots(peerConnection, getCohostOutputTracks());
 }
 
 async function startCohostOffer(remoteBroadcasterId) {
     try {
         const peerConnection = createCohostPeerConnection(remoteBroadcasterId);
+        addMediaSlots(peerConnection, COHOST_SLOTS, 'sendrecv', getCohostOutputTracks());
         const offer = await cohostPeerSession.createLocalDescription('offer');
         if (!offer) return;
         sendCohostMessage({
@@ -4605,6 +4068,10 @@ async function handleCohostOffer(data) {
         const applied = await activePeerSession.setRemoteDescription(data.offer, data.connectionId);
         if (!applied) return;
         syncCohostRemoteVideoTrackRoles(peerConnection);
+        if (!mediaSlots.has(peerConnection)) {
+            await claimCohostSlots(peerConnection);
+        }
+        updateLocalStreamComposition();
         const answer = await activePeerSession.createLocalDescription('answer');
         if (!answer) return;
         sendCohostMessage({
@@ -4628,6 +4095,7 @@ async function handleCohostAnswer(data) {
         const applied = await cohostPeerSession.setRemoteDescription(data.answer, data.connectionId);
         if (applied && cohostPeerConnection) {
             syncCohostRemoteVideoTrackRoles(cohostPeerConnection);
+            updateLocalStreamComposition();
         }
     } catch (error) {
         console.error('處理雙主播 answer 失敗:', error);
@@ -4664,7 +4132,6 @@ function endCohost(notifyOther = true) {
     if (cohostPeerSession) cohostPeerSession.close();
     cohostPeerConnection = null;
     cohostPeerSession = null;
-    cohostLocalMediaStream = null;
     cohostRemoteMediaStream = null;
     cohostRemoteVideoTrackId = null;
     cohostRemoteVideoRoles = {};
@@ -4681,6 +4148,7 @@ function endCohost(notifyOther = true) {
     if (panel) panel.style.display = 'none';
     const container = document.querySelector('.video-container');
     if (container) container.classList.remove('cohost-active');
+    updateLocalStreamComposition();
     addMessage('系統', '已結束雙主播連線');
 }
 

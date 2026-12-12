@@ -2,6 +2,7 @@ const assert = require('assert');
 const fs = require('fs');
 
 const source = fs.readFileSync('script.js', 'utf8');
+const serverSource = fs.readFileSync('server.js', 'utf8');
 const viewerSource = fs.readFileSync('viewer.js', 'utf8');
 const viewerLayoutStyles = fs.readFileSync('viewer-rwd.css', 'utf8');
 const hostStyles = fs.readFileSync('livestream-platform.css', 'utf8');
@@ -12,9 +13,8 @@ assert.ok(
     'cohost remote track should be stored'
 );
 assert.ok(
-    source.includes('newStream.addTrack(mainTrack)') &&
-        source.includes('cohostTracks.forEach(track =>') &&
-        source.includes('newStream.addTrack(track)'),
+    source.includes("const VIEWER_SLOTS = ['audio', 'camera', 'screen', 'cohost-camera', 'cohost-screen']") &&
+        source.includes("addMediaSlots(peerConnection, VIEWER_SLOTS, 'sendonly', getOutputTracks())"),
     'cohost and host tracks should be sent as separate viewer output tracks'
 );
 assert.ok(
@@ -37,24 +37,19 @@ assert.ok(
     'viewer should separate the second shared screen from camera picture-in-picture tracks'
 );
 assert.ok(
-    source.includes('const sourceScreenTrack = currentScreenStream?.getVideoTracks()[0]') &&
-        source.includes('const sourceCameraTrack = getEffectiveCameraVideoTrack()') &&
-        source.includes('const sourceAudioTracks = currentCameraStream?.getAudioTracks() || []'),
+    source.includes("const COHOST_SLOTS = ['audio', 'cohost-camera', 'cohost-screen']") &&
+        source.includes("addMediaSlots(peerConnection, COHOST_SLOTS, 'sendrecv', getCohostOutputTracks())") &&
+        source.includes('await claimCohostSlots(peerConnection)'),
     'cohost peer should receive the screen and camera tracks separately'
 );
 const cohostTrackSyncStart = source.indexOf('async function updateCohostPeerConnectionTracks()');
-const cohostTrackSyncEnd = source.indexOf('\nasync function startCohostOffer()', cohostTrackSyncStart);
+const cohostTrackSyncEnd = source.indexOf('\n}\n', cohostTrackSyncStart);
 const cohostTrackSync = source.slice(cohostTrackSyncStart, cohostTrackSyncEnd);
 assert.ok(
-    cohostTrackSync.includes('const sourceCameraTrack = getEffectiveCameraVideoTrack();') &&
-        cohostTrackSync.includes('localOutputTracks.push(sourceCameraTrack)') &&
-        source.includes('track.enabled = isVideoEnabled'),
-    'cohost camera sender should remain stable while its frames are disabled and re-enabled'
-);
-assert.ok(
-    source.includes("cohostScreenTrack.contentHint = 'cohost-screen'") &&
-        source.includes("cameraTrack.contentHint = 'cohost-camera'"),
-    'cohost peer should explicitly distinguish screen and camera tracks'
+    cohostTrackSync.includes('await syncMediaSlots(peerConnection, getCohostOutputTracks())') &&
+        !cohostTrackSync.includes('addTrack') &&
+        !cohostTrackSync.includes('createLocalDescription'),
+    'cohost senders should remain stable while sources are switched'
 );
 assert.ok(
     source.includes('cohostRemoteMediaStream.removeTrack(event.track)'),
@@ -65,14 +60,13 @@ assert.ok(
     'cohost video track should be identified explicitly'
 );
 assert.ok(
-    source.includes("mainTrack.contentHint = screenTrack ? 'screen' : 'camera'") &&
-        source.includes('cohostRemoteVideoTrackRoleById.set(event.track.id, role)') &&
-        source.includes("pipTrack.contentHint = 'camera-pip'"),
+    source.includes("roles[transceiver.mid] = transceiver.sender.track ? name : 'inactive'") &&
+        source.includes('cohostRemoteVideoTrackRoleById.set(event.track.id, role)'),
     'viewer output tracks should have stable roles'
 );
 assert.ok(
-    source.includes("const localScreenTrack = currentScreenStream?.getVideoTracks()[0] || null") &&
-        source.includes('const mainTrack = localScreenTrack || cameraTrack'),
+    source.includes("const localScreenTrack = getLiveTrack(currentScreenStream, 'video')") &&
+        source.includes('const mainTrack = localScreenTrack || localCameraTrack'),
     'cohost composite left side should use the host screen share explicitly'
 );
 assert.ok(
@@ -81,8 +75,8 @@ assert.ok(
     'host preview should render the cohost in its dedicated right-side element'
 );
 assert.ok(
-    source.includes("['cohost-screen', 'screen'].includes(getCohostTrackRole(track))") &&
-        source.includes("['cohost-camera', 'camera'].includes(getCohostTrackRole(track))") &&
+    source.includes("const cohostScreenTrack = getCohostVideoTrack('cohost-screen')") &&
+        source.includes("const cohostCameraTrack = getCohostVideoTrack('cohost-camera')") &&
         source.includes('cohostVideo.srcObject = new MediaStream(cohostPreviewTracks)') &&
         source.includes('cohostPipVideo.srcObject = new MediaStream([cohostCameraTrack])') &&
         source.includes('cohostScreenTrack && cohostCameraTrack') &&
@@ -92,41 +86,26 @@ assert.ok(
     'host preview should show both cohost screen and camera with the local camera PiP'
 );
 assert.ok(
-    source.includes('getTrackRole(candidate.track)') &&
-        source.includes('usedVideoSenderIds'),
-    'peer connection updates should match senders by track role'
-);
-assert.ok(
-    source.includes('if (!needsRenegotiation)') &&
-        source.includes('軌道已原地替換，無需重新協商'),
+    source.includes('await transceiver.sender.replaceTrack(track)') &&
+        !source.includes('needsRenegotiation'),
     'same-role track replacement should not force renegotiation'
 );
 assert.ok(
-    viewerSource.includes('existingTrack && existingTrack.id !== event.track.id') &&
-        viewerSource.includes('receivedStream.removeTrack(existingTrack)'),
-    'viewer should replace the existing track by role without rebuilding the peer connection'
+    source.includes("type: 'video_track_roles'") &&
+        serverSource.includes("case 'video_track_roles'") &&
+        serverSource.includes("case 'cohost_track_roles'") &&
+        !source.includes('stream_track_reset'),
+    'source changes should be signaled without resetting viewer peer connections'
 );
 assert.ok(
-    source.includes('restartViewerConnectionsForStreamChange') &&
-        source.includes("type: 'stream_track_reset'"),
-    'screen changes should reset viewer peer connections without a page refresh'
+    viewerSource.includes("case 'video_track_roles'") &&
+        viewerSource.includes('if (renderRemoteTracks) renderRemoteTracks()'),
+    'viewer should rearrange its layout on the existing peer connection'
 );
 assert.ok(
-    viewerSource.includes("case 'stream_track_reset'") &&
-        viewerSource.includes('initializePeerConnection()'),
-    'viewer should recreate its peer connection after a stream track reset'
-);
-assert.ok(
-    viewerSource.includes('const primaryStream = new MediaStream([primaryTrack])') &&
-        viewerSource.includes('remoteVideo.srcObject = primaryStream'),
+    viewerSource.includes('mainStream.removeTrack(track)') &&
+        viewerSource.includes('mainStream.addTrack(mainVideoTrack)'),
     'viewer should update the primary display track in place'
-);
-assert.ok(
-    source.includes('cohostPeerConnection') &&
-        source.includes('cohostTracks.forEach(track =>') &&
-        source.includes('newStream.addTrack(track)') &&
-        source.includes('createPeerConnection(viewerId)'),
-    'cohost uses a direct peer connection while viewer output sends separate tracks'
 );
 assert.ok(
     viewerSource.includes('streamVideo.style.aspectRatio = String(aspectRatio)') &&
@@ -147,8 +126,7 @@ assert.ok(
     'video track roles should be sent with offers because contentHint is not signaled by WebRTC'
 );
 assert.ok(
-    source.includes('const cameraTrack = isVideoEnabled ? getEffectiveCameraVideoTrack() : null') &&
-        source.includes('cohostSourceTracks.push(cameraTrack)') &&
+    source.includes("'cohost-camera': isVideoEnabled ? getEffectiveCameraVideoTrack() : null") &&
         source.includes('if (localScreenTrack && localCameraTrack)'),
     'camera should remain available in cohost mode while screen sharing'
 );
@@ -177,11 +155,6 @@ assert.ok(
         viewerLayoutStyles.includes('.screen-share-layout .camera-pip-cohost') &&
         viewerLayoutStyles.includes('@media (max-width: 768px)'),
     'viewer layout should match the host two-screen layout and preserve camera PiP placement'
-);
-assert.ok(
-    source.indexOf('if (cohostRemoteMediaStream?.getVideoTracks().includes(track))') <
-        source.indexOf('if (localStream?.getVideoTracks().includes(track))'),
-    'cohost screen tracks should retain their role in the viewer output stream'
 );
 
 console.log('cohost viewer output tests passed');

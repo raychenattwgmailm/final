@@ -1,0 +1,511 @@
+// 端對端測試：鏡頭 / 麥克風 / 螢幕畫面 / 分頁聲音 四個來源切換時必須互不影響。
+//
+// 用真的 Chrome 開啟主持人與觀眾頁面，並以可辨識的假來源取代裝置：
+//   鏡頭 = 綠色(第二支為黃色)、螢幕 = 紅色 + 900Hz、麥克風 = 440Hz(第二支 600Hz)、分頁聲音 = 1400Hz
+// 再從「觀眾端收到的畫面顏色與聲音頻率」判斷結果。
+//
+// 執行：npm run test:e2e   (可用 CHROME_PATH 指定瀏覽器位置)
+const { spawn } = require('child_process');
+const fs = require('fs');
+const http = require('http');
+const os = require('os');
+const path = require('path');
+const WebSocket = require('ws');
+
+const ROOT = process.env.APP_ROOT || path.join(__dirname, '..');
+const PORT = 32131;
+const CDP_PORT = 32132;
+const BASE_URL = `http://localhost:${PORT}`;
+const VERBOSE = process.argv.includes('--verbose');
+
+const CHROME = [
+    process.env.CHROME_PATH,
+    'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Google/Chrome/Application/chrome.exe',
+    'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium'
+].find(candidate => candidate && fs.existsSync(candidate));
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+// ---------- 注入頁面的程式 ----------
+
+function installFakeMedia() {
+    const contexts = [];
+    function videoTrack(color, width, height) {
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        let frame = 0;
+        const draw = () => {
+            frame += 1;
+            ctx.fillStyle = color;
+            ctx.fillRect(0, 0, width, height);
+            // 左上角的移動方塊，用來判斷畫面是否還在更新
+            ctx.fillStyle = '#fff';
+            ctx.fillRect((frame * 8) % (width / 2), 0, width / 10, height / 10);
+        };
+        draw();
+        setInterval(draw, 50);
+        return canvas.captureStream(20).getVideoTracks()[0];
+    }
+    function audioTrack(frequency) {
+        const ctx = new AudioContext();
+        contexts.push(ctx);
+        const oscillator = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const destination = ctx.createMediaStreamDestination();
+        oscillator.frequency.value = frequency;
+        gain.gain.value = 0.2;
+        oscillator.connect(gain).connect(destination);
+        oscillator.start();
+        return destination.stream.getAudioTracks()[0];
+    }
+    const deviceOf = constraint => {
+        const id = constraint && constraint.deviceId;
+        return (id && (id.exact || id.ideal || id)) || '';
+    };
+    window.__fake = { displayMode: 'screen', denyCamera: false, denyDisplay: false, lastDisplay: null, gumCalls: [] };
+    const devices = navigator.mediaDevices;
+    devices.enumerateDevices = async () => [
+        { kind: 'videoinput', deviceId: 'cam1', label: 'cam1' },
+        { kind: 'videoinput', deviceId: 'cam2', label: 'cam2' },
+        { kind: 'audioinput', deviceId: 'mic1', label: 'mic1' },
+        { kind: 'audioinput', deviceId: 'mic2', label: 'mic2' },
+        { kind: 'audiooutput', deviceId: 'default', label: 'default' }
+    ];
+    devices.getUserMedia = async constraints => {
+        window.__fake.gumCalls.push(constraints);
+        if (constraints.video && window.__fake.denyCamera) {
+            throw new DOMException('no camera', 'NotFoundError');
+        }
+        const tracks = [];
+        if (constraints.video) {
+            tracks.push(videoTrack(deviceOf(constraints.video) === 'cam2' ? '#ffff00' : '#00c000', 640, 480));
+        }
+        if (constraints.audio) {
+            tracks.push(audioTrack(deviceOf(constraints.audio) === 'mic2' ? 600 : 440));
+        }
+        return new MediaStream(tracks);
+    };
+    devices.getDisplayMedia = async () => {
+        if (window.__fake.denyDisplay) {
+            throw new DOMException('denied', 'NotAllowedError');
+        }
+        const isTab = window.__fake.displayMode === 'tab';
+        const stream = new MediaStream([
+            videoTrack(isTab ? '#0000ff' : '#e00000', 1280, 720),
+            audioTrack(isTab ? 1400 : 900)
+        ]);
+        window.__fake.lastDisplay = stream;
+        return stream;
+    };
+}
+
+async function measureViewer() {
+    const names = [['camera', 0, 192, 0], ['camera2', 255, 255, 0], ['screen', 224, 0, 0], ['tab', 0, 0, 255]];
+    const canvas = document.createElement('canvas');
+    canvas.width = 64;
+    canvas.height = 36;
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    const visible = video => video && video.srcObject && video.getClientRects().length > 0 &&
+        getComputedStyle(video).visibility !== 'hidden';
+    const grab = video => {
+        ctx.fillStyle = '#000';
+        ctx.fillRect(0, 0, 64, 36);
+        if (video.videoWidth) ctx.drawImage(video, 0, 0, 64, 36);
+        const pixel = ctx.getImageData(32, 28, 1, 1).data;
+        const bar = Array.from(ctx.getImageData(0, 1, 40, 1).data).map(v => v >> 5).join('');
+        return { pixel, bar };
+    };
+    const inspect = async video => {
+        if (!visible(video)) return 'none';
+        const bars = new Set();
+        let pixel;
+        for (let i = 0; i < 8; i += 1) {
+            const shot = grab(video);
+            pixel = shot.pixel;
+            bars.add(shot.bar);
+            await new Promise(resolve => setTimeout(resolve, 100));
+        }
+        if (pixel[0] < 40 && pixel[1] < 40 && pixel[2] < 40) return 'none';
+        const match = names.find(([, r, g, b]) =>
+            Math.abs(pixel[0] - r) + Math.abs(pixel[1] - g) + Math.abs(pixel[2] - b) < 170);
+        return `${match ? match[0] : `rgb(${pixel.slice(0, 3)})`}${bars.size > 2 ? '' : '(frozen)'}`;
+    };
+    const main = document.getElementById('remoteVideo');
+    const others = Array.from(document.querySelectorAll('#streamVideo video, #pipVideo'))
+        .filter(video => video !== main);
+    const mainResult = await inspect(main);
+    const pipResults = [];
+    for (const video of new Set(others)) {
+        const result = await inspect(video);
+        if (result !== 'none') pipResults.push(result);
+    }
+
+    const audio = [];
+    const audioTracks = main && main.srcObject ? main.srcObject.getAudioTracks().filter(t => t.readyState === 'live') : [];
+    if (audioTracks.length) {
+        const context = new AudioContext();
+        await context.resume();
+        const analyser = context.createAnalyser();
+        analyser.fftSize = 8192;
+        analyser.smoothingTimeConstant = 0;
+        context.createMediaStreamSource(new MediaStream(audioTracks)).connect(analyser);
+        await new Promise(resolve => setTimeout(resolve, 500));
+        const data = new Float32Array(analyser.frequencyBinCount);
+        analyser.getFloatFrequencyData(data);
+        const level = frequency => {
+            const bin = Math.round(frequency / (context.sampleRate / analyser.fftSize));
+            return Math.max(...data.slice(bin - 2, bin + 3));
+        };
+        for (const [name, frequency] of [['mic', 440], ['mic2', 600], ['screen', 900], ['tab', 1400]]) {
+            if (level(frequency) > -50) audio.push(name);
+        }
+        await context.close();
+    }
+    return {
+        main: mainResult,
+        pip: pipResults.sort().join('+') || 'none',
+        audio: audio.join('+') || 'none',
+        muted: Boolean(main && main.muted)
+    };
+}
+
+// ---------- Chrome DevTools Protocol ----------
+
+function getJson(url, method = 'GET') {
+    return new Promise((resolve, reject) => {
+        const request = http.request(url, { method }, response => {
+            let body = '';
+            response.on('data', chunk => { body += chunk; });
+            response.on('end', () => {
+                try { resolve(JSON.parse(body)); } catch (error) { reject(error); }
+            });
+        });
+        request.on('error', reject);
+        request.end();
+    });
+}
+
+async function waitFor(check, label, timeoutMs = 20000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        try {
+            const value = await check();
+            if (value) return value;
+        } catch { /* 尚未就緒 */ }
+        await sleep(200);
+    }
+    throw new Error(`等待逾時：${label}`);
+}
+
+const openPages = new Set();
+
+async function openPage(participant, url) {
+    const target = await getJson(`http://127.0.0.1:${CDP_PORT}/json/new?about:blank`, 'PUT');
+    const socket = new WebSocket(target.webSocketDebuggerUrl);
+    await new Promise((resolve, reject) => {
+        socket.once('open', resolve);
+        socket.once('error', reject);
+    });
+    let nextId = 0;
+    const pending = new Map();
+    const page = { errors: [] };
+    socket.on('message', raw => {
+        const message = JSON.parse(raw);
+        if (message.id) {
+            pending.get(message.id)?.(message);
+            pending.delete(message.id);
+        } else if (message.method === 'Runtime.exceptionThrown') {
+            const details = message.params.exceptionDetails;
+            page.errors.push(details.exception?.description || details.text);
+        } else if (message.method === 'Runtime.consoleAPICalled' && message.params.type === 'error') {
+            page.errors.push(message.params.args.map(arg => arg.description || arg.value).join(' '));
+        }
+    });
+    const send = (method, params = {}) => new Promise(resolve => {
+        nextId += 1;
+        pending.set(nextId, resolve);
+        socket.send(JSON.stringify({ id: nextId, method, params }));
+    });
+    page.evaluate = async expression => {
+        const response = await send('Runtime.evaluate', {
+            expression, awaitPromise: true, returnByValue: true, userGesture: true
+        });
+        if (response.result?.exceptionDetails) {
+            const details = response.result.exceptionDetails;
+            throw new Error(details.exception?.description || details.text);
+        }
+        return response.result?.result?.value;
+    };
+    page.measure = () => page.evaluate(`(${measureViewer})()`);
+    page.close = async () => {
+        openPages.delete(page);
+        await send('Page.close');
+        socket.close();
+    };
+    await send('Runtime.enable');
+    await send('Page.enable');
+    await send('Page.addScriptToEvaluateOnNewDocument', {
+        source: `(${installFakeMedia})();
+            if (location.protocol.startsWith('http')) {
+                localStorage.clear();
+                sessionStorage.setItem('currentUser', ${JSON.stringify(JSON.stringify(participant))});
+            }
+            ${participant.denyCamera ? 'window.__fake.denyCamera = true;' : ''}`
+    });
+    await send('Page.navigate', { url });
+    openPages.add(page);
+    return page;
+}
+
+const openHost = (id, extra = {}) => openPage(
+    { id, displayName: id, role: 'host', ...extra },
+    `${BASE_URL}/livestream_platform.html?broadcaster=${id}`
+);
+const openViewer = (id, hostId) => openPage(
+    { id, displayName: id, role: 'viewer' },
+    `${BASE_URL}/viewer.html?streamer=${hostId}`
+);
+
+// ---------- 斷言 ----------
+
+let failures = 0;
+async function expectViewer(viewer, label, expected) {
+    let actual;
+    // 給畫面切換一點時間；只要在期限內穩定到預期狀態即可
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+        await sleep(1000);
+        actual = await viewer.measure();
+        if (Object.keys(expected).every(key => actual[key] === expected[key])) break;
+    }
+    const ok = Object.keys(expected).every(key => actual[key] === expected[key]);
+    if (!ok) failures += 1;
+    console.log(`${ok ? '  ok  ' : ' FAIL '} ${label}`);
+    if (!ok) {
+        console.log(`        預期 ${JSON.stringify(expected)}`);
+        console.log(`        實際 ${JSON.stringify(actual)}`);
+    }
+}
+function check(label, ok, detail = '') {
+    if (!ok) failures += 1;
+    console.log(`${ok ? '  ok  ' : ' FAIL '} ${label}${ok ? '' : ` ${detail}`}`);
+}
+
+const view = (main, pip, audio) => ({ main, pip, audio, muted: false });
+
+// ---------- 情境 ----------
+
+async function startPair(hostId, extra) {
+    const host = await openHost(hostId, extra);
+    await waitFor(() => host.evaluate('isStreaming'), '主持人開始直播');
+    await sleep(1500);
+    const viewer = await openViewer(`${hostId}-viewer`, hostId);
+    await waitFor(() => viewer.evaluate('peerConnection && peerConnection.connectionState === "connected"'), '觀眾連線');
+    return { host, viewer };
+}
+
+const actions = {
+    camera: host => host.evaluate('toggleVideo()'),
+    mic: host => host.evaluate('toggleAudio()'),
+    screen: host => host.evaluate('window.__fake.displayMode = "screen"; shareScreen()'),
+    tab: host => host.evaluate('window.__fake.displayMode = "tab"; toggleTabAudio()')
+};
+
+const scenarios = {
+    // 走過所有 16 種開關組合(格雷碼順序，每一步只切換一個來源)，每一步都檢查四個來源
+    async matrix() {
+        const { host, viewer } = await startPair('matrix');
+        const state = { camera: true, mic: false, screen: false, tab: false };
+        const expected = () => view(
+            state.screen ? 'screen' : state.camera ? 'camera' : 'none',
+            state.screen && state.camera ? 'camera' : 'none',
+            [state.mic && 'mic', state.screen && 'screen', state.tab && 'tab'].filter(Boolean).join('+') || 'none'
+        );
+        const describe = () => Object.keys(state).filter(key => state[key]).join('+') || '全部關閉';
+        await expectViewer(viewer, `開播預設 → ${describe()}`, expected());
+        await viewer.evaluate('window.__firstPeer = peerConnection; true');
+        const steps = [
+            'mic', 'screen', 'mic', 'tab', 'mic', 'screen', 'mic', 'camera',
+            'mic', 'screen', 'mic', 'tab', 'mic', 'screen', 'mic', 'camera'
+        ];
+        for (const step of steps) {
+            await actions[step](host);
+            state[step] = !state[step];
+            await expectViewer(viewer, `切換 ${step.padEnd(6)} → ${describe()}`, expected());
+        }
+        check('全程沿用同一條 WebRTC 連線', await viewer.evaluate('window.__firstPeer === peerConnection'));
+        return { host, viewer };
+    },
+
+    async devices() {
+        const { host, viewer } = await startPair('devices');
+        await actions.mic(host);
+        await actions.screen(host);
+        await actions.tab(host);
+        await expectViewer(viewer, '四個來源全開', view('screen', 'camera', 'mic+screen+tab'));
+        await host.evaluate('document.getElementById("cameraSelect").value = "cam2"; switchVideoDevice()');
+        await expectViewer(viewer, '分享螢幕中換鏡頭', view('screen', 'camera2', 'mic+screen+tab'));
+        await host.evaluate('document.getElementById("microphoneSelect").value = "mic2"; switchAudioDevice()');
+        await expectViewer(viewer, '分享分頁聲音中換麥克風', view('screen', 'camera2', 'mic2+screen+tab'));
+        await host.evaluate('document.getElementById("qualitySelect").value = "480"; changeQuality()');
+        await expectViewer(viewer, '分享螢幕中換畫質', view('screen', 'camera2', 'mic2+screen+tab'));
+        await actions.screen(host);
+        await expectViewer(viewer, '停止螢幕後回到新鏡頭', view('camera2', 'none', 'mic2+tab'));
+        const late = await openViewer('devices-late', 'devices');
+        await expectViewer(late, '中途加入的觀眾看到相同內容', view('camera2', 'none', 'mic2+tab'));
+        await late.close();
+        return { host, viewer };
+    },
+
+    // 使用者按瀏覽器內建的「停止共用」，或在選擇視窗按取消
+    async browserStop() {
+        const { host, viewer } = await startPair('stop');
+        const endDisplay = () => host.evaluate(`window.__fake.lastDisplay.getTracks().forEach(track => {
+            track.stop(); track.dispatchEvent(new Event('ended'));
+        })`);
+        await actions.mic(host);
+        await actions.tab(host);
+        await actions.screen(host);
+        await expectViewer(viewer, '鏡頭+麥克風+螢幕+分頁聲音', view('screen', 'camera', 'mic+screen+tab'));
+        await endDisplay();
+        await expectViewer(viewer, '瀏覽器停止螢幕共用', view('camera', 'none', 'mic+tab'));
+        await actions.tab(host);
+        await expectViewer(viewer, '關閉分頁聲音', view('camera', 'none', 'mic'));
+        await actions.tab(host);
+        await endDisplay();
+        await expectViewer(viewer, '瀏覽器停止分頁共用', view('camera', 'none', 'mic'));
+        check('分頁聲音按鈕恢復為關閉', await host.evaluate('document.getElementById("tabAudioBtn").dataset.state') === 'off');
+        await host.evaluate('window.__fake.denyDisplay = true; true');
+        await actions.screen(host);
+        await actions.tab(host);
+        await expectViewer(viewer, '取消選擇視窗不影響其他來源', view('camera', 'none', 'mic'));
+        check('取消後按鈕維持關閉', await host.evaluate(
+            'document.getElementById("screenBtn").dataset.state + document.getElementById("tabAudioBtn").dataset.state') === 'offoff');
+        return { host, viewer };
+    },
+
+    async rapid() {
+        const { host, viewer } = await startPair('rapid');
+        await host.evaluate(`window.__fake.displayMode = 'screen';
+            toggleVideo(); toggleAudio(); shareScreen(); toggleVideo(); toggleVideo(); toggleVideo(); true`);
+        await expectViewer(viewer, '連續快速切換後狀態正確', view('screen', 'camera', 'mic+screen'));
+        await host.evaluate('shareScreen(); toggleAudio(); toggleVideo(); toggleVideo(); true');
+        await expectViewer(viewer, '再次快速切換', view('camera', 'none', 'none'));
+        return { host, viewer };
+    },
+
+    async viewerMute() {
+        const { host, viewer } = await startPair('mute');
+        await actions.mic(host);
+        await expectViewer(viewer, '麥克風開啟', view('camera', 'none', 'mic'));
+        await viewer.evaluate('toggleRemoteAudio()');
+        await actions.screen(host);
+        await sleep(1500);
+        await expectViewer(viewer, '主持人切換時保留觀眾自己按的靜音', { main: 'screen', muted: true });
+        return { host, viewer };
+    },
+
+    async noCamera() {
+        const { host, viewer } = await startPair('nocam', { denyCamera: true });
+        await actions.mic(host);
+        await expectViewer(viewer, '沒有鏡頭仍可只用麥克風', view('none', 'none', 'mic'));
+        await actions.screen(host);
+        await expectViewer(viewer, '沒有鏡頭仍可分享螢幕', view('screen', 'none', 'mic+screen'));
+        return { host, viewer };
+    },
+
+    async cohost() {
+        const { host, viewer } = await startPair('hosta');
+        const other = await openHost('hostb');
+        await waitFor(() => other.evaluate('isStreaming'), '第二位主持人開始直播');
+        await sleep(1500);
+        await host.evaluate('inviteCohost("hostb")');
+        await waitFor(() => other.evaluate('Boolean(pendingCohostInvite)'), '收到連線邀請');
+        await other.evaluate('acceptCohostInvite()');
+        await waitFor(() => host.evaluate('cohostPeerConnection && cohostPeerConnection.connectionState === "connected"'), '雙主播連線');
+        await expectViewer(viewer, '雙主播：兩邊鏡頭', view('camera', 'camera', 'none'));
+        await actions.mic(host);
+        await actions.tab(host);
+        await actions.screen(other);
+        await expectViewer(viewer, '對方分享螢幕', view('screen', 'camera+camera', 'mic+tab'));
+        await actions.screen(other);
+        await expectViewer(viewer, '對方停止螢幕', view('camera', 'camera', 'mic+tab'));
+        await actions.camera(other);
+        await expectViewer(viewer, '對方關閉鏡頭', view('camera', 'none', 'mic+tab'));
+        await actions.camera(other);
+        await expectViewer(viewer, '對方重新開啟鏡頭', view('camera', 'camera', 'mic+tab'));
+        await host.evaluate('endCohost()');
+        await expectViewer(viewer, '結束雙主播後自己的來源不變', view('camera', 'none', 'mic+tab'));
+        await other.close();
+        return { host, viewer };
+    }
+};
+
+async function main() {
+    if (!CHROME) {
+        console.log('找不到 Chrome / Edge，請以 CHROME_PATH 指定');
+        process.exitCode = 1;
+        return;
+    }
+    const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'live-e2e-'));
+    const server = spawn(process.execPath, ['server.js'], {
+        cwd: ROOT,
+        env: { ...process.env, NODE_ENV: 'test', HTTP_PORT: String(PORT), HTTPS_PORT: String(PORT) },
+        stdio: 'ignore'
+    });
+    const chrome = spawn(CHROME, [
+        '--headless=new',
+        `--remote-debugging-port=${CDP_PORT}`,
+        `--user-data-dir=${profile}`,
+        '--autoplay-policy=no-user-gesture-required',
+        '--disable-background-timer-throttling',
+        '--disable-backgrounding-occluded-windows',
+        '--disable-renderer-backgrounding',
+        // 讓同一台電腦上的兩個分頁直接以區域網路位址連線，不依賴 mDNS
+        '--disable-features=WebRtcHideLocalIpsWithMdns',
+        '--no-first-run',
+        '--mute-audio',
+        '--window-size=1400,1000',
+        'about:blank'
+    ], { stdio: 'ignore' });
+
+    try {
+        await waitFor(() => getJson(`http://127.0.0.1:${CDP_PORT}/json/version`), 'Chrome 啟動');
+        await waitFor(() => new Promise(resolve => {
+            http.get(BASE_URL, response => { response.resume(); resolve(true); }).on('error', () => resolve(false));
+        }), '伺服器啟動');
+
+        const selected = process.argv.slice(2).filter(arg => !arg.startsWith('--'));
+        for (const [name, run] of Object.entries(scenarios)) {
+            if (selected.length && !selected.includes(name)) continue;
+            console.log(`\n[${name}]`);
+            try {
+                const pages = await run();
+                if (VERBOSE) {
+                    console.log('  主持人錯誤:', pages.host.errors);
+                    console.log('  觀眾錯誤:', pages.viewer.errors);
+                }
+            } catch (error) {
+                failures += 1;
+                console.log(` FAIL  ${name} 中斷：${error.message}`);
+            }
+            for (const page of [...openPages]) await page.close();
+        }
+    } finally {
+        chrome.kill();
+        server.kill();
+        await sleep(1000);
+        try {
+            fs.rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 300 });
+        } catch { /* Windows 可能仍鎖住暫存檔 */ }
+    }
+    console.log(failures ? `\n${failures} 項失敗` : '\n全部通過');
+    process.exitCode = failures ? 1 : 0;
+}
+
+main();

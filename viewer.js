@@ -5,7 +5,7 @@ let socket = null;
 let peerConnection = null;
 let peerSession = null;
 let remoteVideoTrackRoles = {};
-let receivedVideoTrackRolesById = new Map();
+let renderRemoteTracks = null; // 依通道用途重新排列畫面，由 initializePeerConnection 設定
 let isConnected = false;
 let viewerId = sessionStorage.getItem('liveViewerId') ||
     'viewer_' + Math.random().toString(36).substr(2, 9);
@@ -644,6 +644,7 @@ function closeViewerPeerConnection() {
     }
     peerSession = null;
     peerConnection = null;
+    renderRemoteTracks = null;
     window.peerConnection = null;
     const remoteVideo = document.getElementById('remoteVideo');
     if (remoteVideo) {
@@ -769,16 +770,11 @@ function handleWebSocketMessage(data) {
         case 'stream_end':
             handleStreamEnded();
             break;
-        case 'stream_track_reset':
-            closeViewerPeerConnection();
-            initializePeerConnection();
-            if (socket && socket.readyState === WebSocket.OPEN) {
-                socket.send(JSON.stringify({
-                    type: 'request_webrtc_connection',
-                    viewerId,
-                    streamerId: targetStreamerId,
-                    restart: true
-                }));
+        case 'video_track_roles':
+            // 主播切換了鏡頭或螢幕：沿用原連線，只重新排列畫面
+            if (peerSession && peerSession.connectionId === data.connectionId) {
+                remoteVideoTrackRoles = data.videoTrackRoles || {};
+                if (renderRemoteTracks) renderRemoteTracks();
             }
             break;
         case 'cohost_started':
@@ -1331,12 +1327,12 @@ function initializePeerConnection() {
     peerSession = new LiveConnectionCore.PeerSession(peerConnection, null);
     const activePeerSession = peerSession;
     window.peerConnection = peerConnection;
-    const receivedStream = new MediaStream();
+    // remoteVideo 整場使用同一條串流：固定的聲音軌道 + 目前的主畫面。
+    // 切換畫面時只更換其中的視訊軌道，聲音不會中斷。
+    const mainStream = new MediaStream();
     const receivedVideoTracksByMid = new Map();
     const additionalVideoElementsByTrackId = new Map();
-    receivedVideoTrackRolesById = new Map();
-    const getReceivedVideoTrackRole = track =>
-        receivedVideoTrackRolesById.get(track.id) || track.contentHint;
+    let playbackStarted = false;
     
     // 檢查接收端編解碼器能力
     if (window.RTCRtpReceiver && RTCRtpReceiver.getCapabilities) {
@@ -1363,6 +1359,359 @@ function initializePeerConnection() {
         }
     }
     
+    const remoteVideo = document.getElementById('remoteVideo');
+    const videoPlaceholder = document.getElementById('videoPlaceholder');
+    const playPrompt = document.getElementById('playPrompt');
+    const streamVideo = document.getElementById('streamVideo');
+    const syncScreenShareAspectRatio = () => {
+        if (!streamVideo?.classList.contains('screen-share-layout') ||
+            !remoteVideo.videoWidth || !remoteVideo.videoHeight) {
+            return;
+        }
+        const aspectRatio = remoteVideo.videoWidth / remoteVideo.videoHeight;
+        streamVideo.style.setProperty(
+            '--shared-screen-aspect-ratio',
+            `${remoteVideo.videoWidth} / ${remoteVideo.videoHeight}`
+        );
+        streamVideo.style.setProperty(
+            '--shared-screen-layout-aspect-ratio',
+            String(aspectRatio * 2)
+        );
+    };
+    
+    const syncAspectRatio = () => {
+        if (!streamVideo || !remoteVideo.videoWidth || !remoteVideo.videoHeight) {
+            return;
+        }
+        const aspectRatio = remoteVideo.videoWidth / remoteVideo.videoHeight;
+        if (streamVideo.classList.contains('screen-share-layout')) {
+            syncScreenShareAspectRatio();
+        } else {
+            streamVideo.style.aspectRatio = String(aspectRatio);
+        }
+        remoteVideo.style.aspectRatio = String(aspectRatio);
+    };
+
+    // 依照各通道目前的用途(remoteVideoTrackRoles)重新排列畫面
+    const renderTracks = () => {
+        // 依用途分配主畫面、副畫面與畫中畫
+        const roleByTrack = new Map();
+        receivedVideoTracksByMid.forEach((track, mid) => {
+            const role = remoteVideoTrackRoles[mid];
+            if (role && role !== 'inactive') {
+                roleByTrack.set(track, role);
+            }
+        });
+        const videoTracks = Array.from(roleByTrack.keys());
+        const getTrackRole = track => roleByTrack.get(track) || '';
+        const screenTracks = videoTracks.filter(track =>
+            ['screen', 'cohost-screen'].includes(getTrackRole(track))
+        );
+        const mainVideoTrack = screenTracks[0] || videoTracks.find(track =>
+            ['camera', 'camera-pip', 'cohost-camera', 'cohost-composite'].includes(getTrackRole(track))
+        ) || videoTracks[0];
+        if (videoTracks.length > 0) {
+            const videoTrack = mainVideoTrack;
+            console.log('🎥 視頻軌道詳情:', {
+                kind: videoTrack.kind,
+                id: videoTrack.id,
+                label: videoTrack.label,
+                readyState: videoTrack.readyState,
+                enabled: videoTrack.enabled,
+                muted: videoTrack.muted
+            });
+        
+            // 獲取視頻軌道設定
+            const settings = videoTrack.getSettings();
+            if (settings) {
+                console.log('⚙️ 視頻設定:', settings);
+            }
+
+            const secondaryScreenTrack = screenTracks.find(track =>
+                track.id !== mainVideoTrack.id
+            );
+            const cameraTracks = videoTracks.filter(track =>
+                track.id !== mainVideoTrack.id &&
+                track.id !== secondaryScreenTrack?.id &&
+                ['camera', 'camera-pip', 'cohost-camera'].includes(getTrackRole(track))
+            );
+            const secondaryTrack = secondaryScreenTrack || cameraTracks.shift() ||
+                videoTracks.find(track =>
+                    track.id !== mainVideoTrack.id &&
+                    track.id !== secondaryScreenTrack?.id
+                );
+            streamVideo?.classList.toggle('screen-share-layout', Boolean(secondaryScreenTrack));
+            if (secondaryTrack) {
+                const pipVideo = document.getElementById('pipVideo') ||
+                    document.createElement('video');
+                pipVideo.id = 'pipVideo';
+                pipVideo.autoplay = true;
+                pipVideo.playsInline = true;
+                pipVideo.muted = true;
+                pipVideo.className = secondaryScreenTrack
+                    ? 'secondary-screen-video'
+                    : `camera-pip-video ${getTrackRole(secondaryTrack) === 'cohost-camera'
+                        ? 'camera-pip-cohost'
+                        : 'camera-pip-host'}`;
+                pipVideo.style.display = 'block';
+                if (secondaryScreenTrack) {
+                    if (pipVideo.parentElement !== streamVideo) {
+                        streamVideo?.appendChild(pipVideo);
+                    }
+                } else {
+                    let cameraPipStack = document.getElementById('cameraPipStack');
+                    if (!cameraPipStack) {
+                        cameraPipStack = document.createElement('div');
+                        cameraPipStack.id = 'cameraPipStack';
+                        cameraPipStack.className = 'camera-pip-stack';
+                        streamVideo?.appendChild(cameraPipStack);
+                    }
+                    if (pipVideo.parentElement !== cameraPipStack) {
+                        cameraPipStack.appendChild(pipVideo);
+                    }
+                }
+                if (secondaryScreenTrack) {
+                    pipVideo.onloadedmetadata = syncScreenShareAspectRatio;
+                }
+                if (pipVideo.srcObject?.getVideoTracks()[0] !== secondaryTrack) {
+                    pipVideo.srcObject = new MediaStream([secondaryTrack]);
+                }
+                pipVideo.style.display = 'block';
+            } else {
+                const pipVideo = document.getElementById('pipVideo');
+                if (pipVideo) {
+                    pipVideo.srcObject = null;
+                    pipVideo.style.display = 'none';
+                }
+            }
+            const extraTracks = videoTracks.filter(track =>
+                track.id !== mainVideoTrack.id && track.id !== secondaryTrack?.id
+            );
+            const activeExtraTrackIds = new Set(extraTracks.map(track => track.id));
+            extraTracks.forEach(track => {
+                let extraVideo = additionalVideoElementsByTrackId.get(track.id);
+                if (!extraVideo) {
+                    extraVideo = document.createElement('video');
+                    extraVideo.autoplay = true;
+                    extraVideo.playsInline = true;
+                    extraVideo.muted = true;
+                    additionalVideoElementsByTrackId.set(track.id, extraVideo);
+                }
+                const role = getTrackRole(track);
+                if (role === 'screen' || role === 'cohost-screen') {
+                    extraVideo.className = 'additional-stream-video secondary-screen-video';
+                    if (extraVideo.parentElement !== streamVideo) {
+                        streamVideo?.appendChild(extraVideo);
+                    }
+                } else {
+                    extraVideo.className = `additional-stream-video camera-pip-video ${
+                        role === 'cohost-camera' ? 'camera-pip-cohost' : 'camera-pip-host'
+                    }`;
+                    let cameraPipStack = document.getElementById('cameraPipStack');
+                    if (!cameraPipStack) {
+                        cameraPipStack = document.createElement('div');
+                        cameraPipStack.id = 'cameraPipStack';
+                        cameraPipStack.className = 'camera-pip-stack';
+                        streamVideo?.appendChild(cameraPipStack);
+                    }
+                    if (extraVideo.parentElement !== cameraPipStack) {
+                        cameraPipStack.appendChild(extraVideo);
+                    }
+                }
+                if (extraVideo.srcObject?.getVideoTracks()[0] !== track) {
+                    extraVideo.srcObject = new MediaStream([track]);
+                }
+                extraVideo.style.display = 'block';
+            });
+            additionalVideoElementsByTrackId.forEach((video, trackId) => {
+                if (!activeExtraTrackIds.has(trackId)) {
+                    video.srcObject = null;
+                    video.remove();
+                    additionalVideoElementsByTrackId.delete(trackId);
+                }
+            });
+        } else {
+            console.log('主播目前沒有開啟任何畫面');
+            additionalVideoElementsByTrackId.forEach(video => {
+                video.srcObject = null;
+                video.remove();
+            });
+            additionalVideoElementsByTrackId.clear();
+            streamVideo?.classList.remove('screen-share-layout');
+            const pipVideo = document.getElementById('pipVideo');
+            if (pipVideo) {
+                pipVideo.srcObject = null;
+                pipVideo.style.display = 'none';
+            }
+        }
+
+        // 更換主畫面，聲音軌道維持不動
+        mainStream.getVideoTracks().forEach(track => {
+            if (track !== mainVideoTrack) mainStream.removeTrack(track);
+        });
+        if (mainVideoTrack && !mainStream.getVideoTracks().includes(mainVideoTrack)) {
+            mainStream.addTrack(mainVideoTrack);
+        }
+        if (remoteVideo.srcObject !== mainStream) {
+            remoteVideo.srcObject = mainStream;
+        }
+
+        // 確保視頻容器有 live 類別（CSS 要求）
+        if (streamVideo && !streamVideo.classList.contains('live')) {
+            streamVideo.classList.add('live');
+            console.log('✅ 添加 live 類別到 stream-video 容器');
+        }
+        
+        // 確保視頻元素顯示
+        remoteVideo.style.display = 'block';
+        if (videoPlaceholder) videoPlaceholder.style.display = 'none';
+    };
+
+    // 設定播放元素並嘗試自動播放，每條連線只需執行一次
+    const startPlayback = () => {
+        // 監聽視頻元素的事件
+        remoteVideo.onloadedmetadata = function() {
+            console.log('✅ 視頻元數據已載入');
+            console.log('📏 視頻尺寸:', remoteVideo.videoWidth, 'x', remoteVideo.videoHeight);
+            console.log('⏱️ 視頻時長:', remoteVideo.duration);
+
+            syncAspectRatio();
+
+            if (mainStream.getVideoTracks().length > 0 &&
+                (remoteVideo.videoWidth === 0 || remoteVideo.videoHeight === 0)) {
+                console.warn('⚠️ 視頻尺寸為 0，可能是解碼問題');
+                displaySystemMessage('⚠️ 視頻解碼異常，正在重試...');
+            } else {
+                // displaySystemMessage('✅ 視頻元數據已載入');
+            }
+        };
+    
+        remoteVideo.onloadeddata = function() {
+            console.log('✅ 視頻數據已載入，準備播放');
+            // displaySystemMessage('🎬 視頻數據已載入');
+        };
+        // 在鏡頭與螢幕之間切換時，畫面比例會跟著改變
+        remoteVideo.onresize = syncAspectRatio;
+    
+        remoteVideo.oncanplay = function() {
+            console.log('✅ 視頻可以開始播放');
+            // displaySystemMessage('▶️ 視頻準備就緒');
+        };
+    
+        remoteVideo.onplay = function() {
+            console.log('✅ 視頻開始播放');
+            // displaySystemMessage('🎬 視頻播放開始');
+            if (playPrompt) playPrompt.style.display = 'none';
+        };
+    
+        remoteVideo.onwaiting = function() {
+            console.log('⏳ 視頻等待數據');
+            // displaySystemMessage('⏳ 等待視頻數據...');
+        };
+    
+        remoteVideo.onstalled = function() {
+            console.warn('⚠️ 視頻播放停滯');
+            // displaySystemMessage('⚠️ 視頻播放停滯，檢查網路連接');
+        };
+    
+        remoteVideo.onerror = function(error) {
+            console.error('❌ 視頻播放錯誤:', error);
+            console.error('❌ 視頻錯誤詳情:', {
+                error: remoteVideo.error,
+                code: remoteVideo.error ? remoteVideo.error.code : 'unknown',
+                message: remoteVideo.error ? remoteVideo.error.message : 'unknown'
+            });
+        
+            let errorMessage = '視頻播放錯誤';
+            if (remoteVideo.error) {
+                switch (remoteVideo.error.code) {
+                    case 1: errorMessage = '視頻載入中止'; break;
+                    case 2: errorMessage = '網路錯誤'; break;
+                    case 3: errorMessage = '視頻解碼錯誤'; break;
+                    case 4: errorMessage = '不支援的視頻格式'; break;
+                    default: errorMessage = '未知視頻錯誤';
+                }
+            }
+        
+            displaySystemMessage('❌ ' + errorMessage + '，請重新整理頁面');
+        };
+    
+        // 強制自動播放 - 多種策略
+        const tryAutoPlay = async () => {
+            try {
+                // 策略1: 嘗試靜音播放
+                remoteVideo.muted = true;
+                await remoteVideo.play();
+                console.log('✅ 靜音自動播放成功');
+            
+                // 延遲後嘗試取消靜音
+                setTimeout(async () => {
+                    try {
+                        // 檢查瀏覽器是否允許自動取消靜音
+                        if (remoteVideo.muted) {
+                            // 嘗試播放以觸發用戶互動檢查
+                            await remoteVideo.play();
+                            remoteVideo.muted = false;
+                            updateRemoteAudioButton();
+                            console.log('✅ 已取消靜音');
+                        }
+                    } catch (unmuteError) {
+                        console.warn('⚠️ 取消靜音失敗，保持靜音模式:', unmuteError.message);
+                        // 顯示提示用戶點擊取消靜音
+                        displaySystemMessage('🔊 請點擊視頻取消靜音以聽到聲音');
+                        // 啟用用戶互動處理
+                        enableAudioOnUserInteraction();
+                    }
+                }, 1000);
+            
+            // displaySystemMessage('🎬 視頻已開始播放');
+                return true;
+            } catch (error1) {
+                console.log('策略1失敗，嘗試策略2:', error1);
+            
+                try {
+                    // 策略2: 強制播放（保持靜音）
+                    remoteVideo.muted = true;
+                    remoteVideo.autoplay = true;
+                    remoteVideo.setAttribute('autoplay', '');
+                    remoteVideo.setAttribute('muted', '');
+                    await remoteVideo.play();
+                    console.log('✅ 強制靜音播放成功');
+                    // displaySystemMessage('🎬 視頻已開始播放（靜音模式）');
+                    return true;
+                } catch (error2) {
+                    console.log('策略2失敗，嘗試策略3:', error2);
+                
+                    try {
+                        // 策略3: 使用 requestAnimationFrame
+                        await new Promise((resolve, reject) => {
+                            requestAnimationFrame(async () => {
+                                try {
+                                    remoteVideo.muted = true;
+                                    await remoteVideo.play();
+                                    resolve();
+                                } catch (e) {
+                                    reject(e);
+                                }
+                            });
+                        });
+                        console.log('✅ RAF 策略播放成功');
+                        // displaySystemMessage('🎬 視頻已開始播放');
+                        return true;
+                    } catch (error3) {
+                        console.log('所有自動播放策略都失敗:', error3);
+                        // 不顯示播放按鈕，而是自動重試
+                        setTimeout(tryAutoPlay, 2000);
+                        displaySystemMessage('🔄 正在嘗試自動播放...');
+                        return false;
+                    }
+                }
+            }
+        };
+
+        tryAutoPlay();
+    };
+
     peerConnection.ontrack = function(event) {
         if (peerConnection !== activePeerConnection || !event.track) return;
 
@@ -1374,400 +1723,23 @@ function initializePeerConnection() {
             readyState: event.track.readyState,
             enabled: event.track.enabled
         });
-        
-        const remoteVideo = document.getElementById('remoteVideo');
-        const videoPlaceholder = document.getElementById('videoPlaceholder');
-        const playPrompt = document.getElementById('playPrompt');
-        const streamVideo = document.getElementById('streamVideo');
-        const syncScreenShareAspectRatio = () => {
-            if (!streamVideo?.classList.contains('screen-share-layout') ||
-                !remoteVideo.videoWidth || !remoteVideo.videoHeight) {
-                return;
-            }
-            const aspectRatio = remoteVideo.videoWidth / remoteVideo.videoHeight;
-            streamVideo.style.setProperty(
-                '--shared-screen-aspect-ratio',
-                `${remoteVideo.videoWidth} / ${remoteVideo.videoHeight}`
-            );
-            streamVideo.style.setProperty(
-                '--shared-screen-layout-aspect-ratio',
-                String(aspectRatio * 2)
-            );
-        };
-        
+
         if (event.track.kind === 'audio') {
+            mainStream.addTrack(event.track);
             const audioButton = document.getElementById('remoteAudioToggleBtn');
             if (audioButton) audioButton.hidden = false;
             updateRemoteAudioButton();
+        } else {
+            receivedVideoTracksByMid.set(event.transceiver.mid, event.track);
         }
 
-        if (remoteVideo) {
-            const mid = event.transceiver && event.transceiver.mid;
-            const trackRole = mid !== null && mid !== undefined
-                ? remoteVideoTrackRoles[mid]
-                : null;
-            const existingTrack = event.track.kind === 'video' && mid !== null && mid !== undefined
-                ? receivedVideoTracksByMid.get(mid)
-                : null;
-            if (existingTrack && existingTrack.id !== event.track.id) {
-                receivedStream.removeTrack(existingTrack);
-                receivedVideoTrackRolesById.delete(existingTrack.id);
-            }
-            if (event.track.kind === 'video' && trackRole === 'inactive') {
-                const inactiveTrack = existingTrack || event.track;
-                receivedStream.removeTrack(inactiveTrack);
-                receivedVideoTracksByMid.delete(mid);
-                receivedVideoTrackRolesById.set(inactiveTrack.id, 'inactive');
-                return;
-            }
-            if (event.track.kind === 'video') {
-                if (trackRole) {
-                    receivedVideoTrackRolesById.set(event.track.id, trackRole);
-                }
-                if (mid !== null && mid !== undefined) {
-                    receivedVideoTracksByMid.set(mid, event.track);
-                }
-            }
-            if (!receivedStream.getTracks().some(track => track.id === event.track.id)) {
-                receivedStream.addTrack(event.track);
-            }
-            const stream = receivedStream;
-            console.log('📺 設置視頻流到 video 元素');
-            console.log('🔍 流詳情:', {
-                id: stream.id,
-                active: stream.active,
-                videoTracks: stream.getVideoTracks().length,
-                audioTracks: stream.getAudioTracks().length
-            });
-            
-            // 檢查視頻軌道詳情
-            const videoTracks = stream.getVideoTracks().filter(track =>
-                getReceivedVideoTrackRole(track) !== 'inactive'
-            );
-            const getTrackRole = track => getReceivedVideoTrackRole(track) || '';
-            const screenTracks = videoTracks.filter(track =>
-                ['screen', 'cohost-screen'].includes(getTrackRole(track))
-            );
-            const mainVideoTrack = screenTracks[0] || videoTracks.find(track =>
-                ['camera', 'camera-pip', 'cohost-camera', 'cohost-composite'].includes(getTrackRole(track))
-            ) || videoTracks[0];
-            if (videoTracks.length > 0) {
-                const videoTrack = mainVideoTrack;
-                console.log('🎥 視頻軌道詳情:', {
-                    kind: videoTrack.kind,
-                    id: videoTrack.id,
-                    label: videoTrack.label,
-                    readyState: videoTrack.readyState,
-                    enabled: videoTrack.enabled,
-                    muted: videoTrack.muted
-                });
-                
-                // 獲取視頻軌道設定
-                const settings = videoTrack.getSettings();
-                if (settings) {
-                    console.log('⚙️ 視頻設定:', settings);
-                }
-
-                const secondaryScreenTrack = screenTracks.find(track =>
-                    track.id !== mainVideoTrack.id
-                );
-                const cameraTracks = videoTracks.filter(track =>
-                    track.id !== mainVideoTrack.id &&
-                    track.id !== secondaryScreenTrack?.id &&
-                    ['camera', 'camera-pip', 'cohost-camera'].includes(getTrackRole(track))
-                );
-                const secondaryTrack = secondaryScreenTrack || cameraTracks.shift() ||
-                    videoTracks.find(track =>
-                        track.id !== mainVideoTrack.id &&
-                        track.id !== secondaryScreenTrack?.id
-                    );
-                streamVideo?.classList.toggle('screen-share-layout', Boolean(secondaryScreenTrack));
-                if (secondaryTrack) {
-                    const pipVideo = document.getElementById('pipVideo') ||
-                        document.createElement('video');
-                    pipVideo.id = 'pipVideo';
-                    pipVideo.autoplay = true;
-                    pipVideo.playsInline = true;
-                    pipVideo.muted = true;
-                    pipVideo.className = secondaryScreenTrack
-                        ? 'secondary-screen-video'
-                        : `camera-pip-video ${getTrackRole(secondaryTrack) === 'cohost-camera'
-                            ? 'camera-pip-cohost'
-                            : 'camera-pip-host'}`;
-                    pipVideo.style.display = 'block';
-                    if (secondaryScreenTrack) {
-                        if (pipVideo.parentElement !== streamVideo) {
-                            streamVideo?.appendChild(pipVideo);
-                        }
-                    } else {
-                        let cameraPipStack = document.getElementById('cameraPipStack');
-                        if (!cameraPipStack) {
-                            cameraPipStack = document.createElement('div');
-                            cameraPipStack.id = 'cameraPipStack';
-                            cameraPipStack.className = 'camera-pip-stack';
-                            streamVideo?.appendChild(cameraPipStack);
-                        }
-                        if (pipVideo.parentElement !== cameraPipStack) {
-                            cameraPipStack.appendChild(pipVideo);
-                        }
-                    }
-                    if (secondaryScreenTrack) {
-                        pipVideo.onloadedmetadata = syncScreenShareAspectRatio;
-                    }
-                    pipVideo.srcObject = new MediaStream([secondaryTrack]);
-                    pipVideo.style.display = 'block';
-                } else {
-                    const pipVideo = document.getElementById('pipVideo');
-                    if (pipVideo) {
-                        pipVideo.srcObject = null;
-                        pipVideo.style.display = 'none';
-                    }
-                }
-                const extraTracks = videoTracks.filter(track =>
-                    track.id !== mainVideoTrack.id && track.id !== secondaryTrack?.id
-                );
-                const activeExtraTrackIds = new Set(extraTracks.map(track => track.id));
-                extraTracks.forEach(track => {
-                    let extraVideo = additionalVideoElementsByTrackId.get(track.id);
-                    if (!extraVideo) {
-                        extraVideo = document.createElement('video');
-                        extraVideo.autoplay = true;
-                        extraVideo.playsInline = true;
-                        extraVideo.muted = true;
-                        additionalVideoElementsByTrackId.set(track.id, extraVideo);
-                    }
-                    const role = getTrackRole(track);
-                    if (role === 'screen' || role === 'cohost-screen') {
-                        extraVideo.className = 'additional-stream-video secondary-screen-video';
-                        if (extraVideo.parentElement !== streamVideo) {
-                            streamVideo?.appendChild(extraVideo);
-                        }
-                    } else {
-                        extraVideo.className = `additional-stream-video camera-pip-video ${
-                            role === 'cohost-camera' ? 'camera-pip-cohost' : 'camera-pip-host'
-                        }`;
-                        let cameraPipStack = document.getElementById('cameraPipStack');
-                        if (!cameraPipStack) {
-                            cameraPipStack = document.createElement('div');
-                            cameraPipStack.id = 'cameraPipStack';
-                            cameraPipStack.className = 'camera-pip-stack';
-                            streamVideo?.appendChild(cameraPipStack);
-                        }
-                        if (extraVideo.parentElement !== cameraPipStack) {
-                            cameraPipStack.appendChild(extraVideo);
-                        }
-                    }
-                    extraVideo.srcObject = new MediaStream([track]);
-                    extraVideo.style.display = 'block';
-                });
-                additionalVideoElementsByTrackId.forEach((video, trackId) => {
-                    if (!activeExtraTrackIds.has(trackId)) {
-                        video.srcObject = null;
-                        video.remove();
-                        additionalVideoElementsByTrackId.delete(trackId);
-                    }
-                });
-            } else {
-                console.warn('⚠️ 沒有視頻軌道在流中');
-                streamVideo?.classList.remove('screen-share-layout');
-                const pipVideo = document.getElementById('pipVideo');
-                if (pipVideo) {
-                    pipVideo.srcObject = null;
-                    pipVideo.style.display = 'none';
-                }
-            }
-            
-            if (remoteVideo.srcObject !== stream) {
-                remoteVideo.srcObject = stream;
-            }
-            const primaryTrack = mainVideoTrack;
-            if (primaryTrack && remoteVideo.srcObject?.getVideoTracks()[0]?.id !== primaryTrack.id) {
-                const primaryStream = new MediaStream([primaryTrack]);
-                remoteVideo.srcObject = primaryStream;
-            }
-            event.track.addEventListener('ended', () => {
-                receivedStream.removeTrack(event.track);
-                if (event.track.kind === 'video') {
-                    const mid = event.transceiver && event.transceiver.mid;
-                    if (mid !== null && mid !== undefined) {
-                        receivedVideoTracksByMid.delete(mid);
-                    }
-                    receivedVideoTrackRolesById.delete(event.track.id);
-                }
-                if (event.track.kind === 'audio') {
-                    const audioButton = document.getElementById('remoteAudioToggleBtn');
-                    if (audioButton) {
-                        audioButton.hidden = !receivedStream.getAudioTracks().some(track => track.readyState === 'live');
-                    }
-                    updateRemoteAudioButton();
-                }
-            }, { once: true });
-            
-            // 確保視頻容器有 live 類別（CSS 要求）
-            if (streamVideo && !streamVideo.classList.contains('live')) {
-                streamVideo.classList.add('live');
-                console.log('✅ 添加 live 類別到 stream-video 容器');
-            }
-            
-            // 確保視頻元素顯示
-            remoteVideo.style.display = 'block';
-            if (videoPlaceholder) videoPlaceholder.style.display = 'none';
-            
-            // 監聽視頻元素的事件
-            remoteVideo.onloadedmetadata = function() {
-                console.log('✅ 視頻元數據已載入');
-                console.log('📏 視頻尺寸:', remoteVideo.videoWidth, 'x', remoteVideo.videoHeight);
-                console.log('⏱️ 視頻時長:', remoteVideo.duration);
-
-                if (remoteVideo.videoWidth && remoteVideo.videoHeight) {
-                    const aspectRatio = remoteVideo.videoWidth / remoteVideo.videoHeight;
-                    const streamVideo = document.getElementById('streamVideo');
-                    if (streamVideo) {
-                        if (streamVideo.classList.contains('screen-share-layout')) {
-                            syncScreenShareAspectRatio();
-                        } else {
-                            streamVideo.style.aspectRatio = String(aspectRatio);
-                        }
-                    }
-                    remoteVideo.style.aspectRatio = String(aspectRatio);
-                }
-                
-                if (remoteVideo.videoWidth === 0 || remoteVideo.videoHeight === 0) {
-                    console.warn('⚠️ 視頻尺寸為 0，可能是解碼問題');
-                    displaySystemMessage('⚠️ 視頻解碼異常，正在重試...');
-                } else {
-                    // displaySystemMessage('✅ 視頻元數據已載入');
-                }
-            };
-            
-            remoteVideo.onloadeddata = function() {
-                console.log('✅ 視頻數據已載入，準備播放');
-                // displaySystemMessage('🎬 視頻數據已載入');
-            };
-            remoteVideo.onresize = syncScreenShareAspectRatio;
-            syncScreenShareAspectRatio();
-            
-            remoteVideo.oncanplay = function() {
-                console.log('✅ 視頻可以開始播放');
-                // displaySystemMessage('▶️ 視頻準備就緒');
-            };
-            
-            remoteVideo.onplay = function() {
-                console.log('✅ 視頻開始播放');
-                // displaySystemMessage('🎬 視頻播放開始');
-                if (playPrompt) playPrompt.style.display = 'none';
-            };
-            
-            remoteVideo.onwaiting = function() {
-                console.log('⏳ 視頻等待數據');
-                // displaySystemMessage('⏳ 等待視頻數據...');
-            };
-            
-            remoteVideo.onstalled = function() {
-                console.warn('⚠️ 視頻播放停滯');
-                // displaySystemMessage('⚠️ 視頻播放停滯，檢查網路連接');
-            };
-            
-            remoteVideo.onerror = function(error) {
-                console.error('❌ 視頻播放錯誤:', error);
-                console.error('❌ 視頻錯誤詳情:', {
-                    error: remoteVideo.error,
-                    code: remoteVideo.error ? remoteVideo.error.code : 'unknown',
-                    message: remoteVideo.error ? remoteVideo.error.message : 'unknown'
-                });
-                
-                let errorMessage = '視頻播放錯誤';
-                if (remoteVideo.error) {
-                    switch (remoteVideo.error.code) {
-                        case 1: errorMessage = '視頻載入中止'; break;
-                        case 2: errorMessage = '網路錯誤'; break;
-                        case 3: errorMessage = '視頻解碼錯誤'; break;
-                        case 4: errorMessage = '不支援的視頻格式'; break;
-                        default: errorMessage = '未知視頻錯誤';
-                    }
-                }
-                
-                displaySystemMessage('❌ ' + errorMessage + '，請重新整理頁面');
-            };
-            
-            // 強制自動播放 - 多種策略
-            const tryAutoPlay = async () => {
-                try {
-                    // 策略1: 嘗試靜音播放
-                    remoteVideo.muted = true;
-                    await remoteVideo.play();
-                    console.log('✅ 靜音自動播放成功');
-                    
-                    // 延遲後嘗試取消靜音
-                    setTimeout(async () => {
-                        try {
-                            // 檢查瀏覽器是否允許自動取消靜音
-                            if (remoteVideo.muted) {
-                                // 嘗試播放以觸發用戶互動檢查
-                                await remoteVideo.play();
-                                remoteVideo.muted = false;
-                                updateRemoteAudioButton();
-                                console.log('✅ 已取消靜音');
-                            }
-                        } catch (unmuteError) {
-                            console.warn('⚠️ 取消靜音失敗，保持靜音模式:', unmuteError.message);
-                            // 顯示提示用戶點擊取消靜音
-                            displaySystemMessage('🔊 請點擊視頻取消靜音以聽到聲音');
-                            // 啟用用戶互動處理
-                            enableAudioOnUserInteraction();
-                        }
-                    }, 1000);
-                    
-                // displaySystemMessage('🎬 視頻已開始播放');
-                    return true;
-                } catch (error1) {
-                    console.log('策略1失敗，嘗試策略2:', error1);
-                    
-                    try {
-                        // 策略2: 強制播放（保持靜音）
-                        remoteVideo.muted = true;
-                        remoteVideo.autoplay = true;
-                        remoteVideo.setAttribute('autoplay', '');
-                        remoteVideo.setAttribute('muted', '');
-                        await remoteVideo.play();
-                        console.log('✅ 強制靜音播放成功');
-                        // displaySystemMessage('🎬 視頻已開始播放（靜音模式）');
-                        return true;
-                    } catch (error2) {
-                        console.log('策略2失敗，嘗試策略3:', error2);
-                        
-                        try {
-                            // 策略3: 使用 requestAnimationFrame
-                            await new Promise((resolve, reject) => {
-                                requestAnimationFrame(async () => {
-                                    try {
-                                        remoteVideo.muted = true;
-                                        await remoteVideo.play();
-                                        resolve();
-                                    } catch (e) {
-                                        reject(e);
-                                    }
-                                });
-                            });
-                            console.log('✅ RAF 策略播放成功');
-                            // displaySystemMessage('🎬 視頻已開始播放');
-                            return true;
-                        } catch (error3) {
-                            console.log('所有自動播放策略都失敗:', error3);
-                            // 不顯示播放按鈕，而是自動重試
-                            setTimeout(tryAutoPlay, 2000);
-                            displaySystemMessage('🔄 正在嘗試自動播放...');
-                            return false;
-                        }
-                    }
-                }
-            };
-            
-            tryAutoPlay();
-        } else {
-            console.error('未收到有效的視頻流');
+        renderTracks();
+        if (!playbackStarted) {
+            playbackStarted = true;
+            startPlayback();
         }
     };
+    renderRemoteTracks = renderTracks;
     
     peerConnection.onconnectionstatechange = function() {
         if (peerConnection !== activePeerConnection) return;
@@ -1927,17 +1899,7 @@ async function handleOffer(offer, connectionId) {
         if (!applied || peerSession !== activePeerSession) {
             return;
         }
-        peerConnection.getTransceivers().forEach(transceiver => {
-            if (transceiver.receiver.track.kind !== 'video' || transceiver.mid === null) {
-                return;
-            }
-            const role = remoteVideoTrackRoles[transceiver.mid];
-            if (role && role !== 'inactive') {
-                receivedVideoTrackRolesById.set(transceiver.receiver.track.id, role);
-            } else if (role === 'inactive') {
-                receivedVideoTrackRolesById.set(transceiver.receiver.track.id, 'inactive');
-            }
-        });
+        if (renderRemoteTracks) renderRemoteTracks();
         const answer = await activePeerSession.createLocalDescription('answer');
         if (!answer) return;
         

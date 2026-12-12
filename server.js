@@ -272,8 +272,8 @@ function setupWebSocketHandlers() {
                         handleIceCandidate(wss, message);
                         break;
 
-                    case 'stream_track_reset':
-                        handleStreamTrackReset(wss, message);
+                    case 'video_track_roles':
+                        handleVideoTrackRoles(wss, message);
                         break;
 
                     case 'cohost_invite':
@@ -281,6 +281,7 @@ function setupWebSocketHandlers() {
                     case 'cohost_offer':
                     case 'cohost_answer':
                     case 'cohost_ice':
+                    case 'cohost_track_roles':
                     case 'cohost_restart_request':
                     case 'cohost_end':
                         handleCohostRelay(wss, message);
@@ -1055,36 +1056,34 @@ function handleAnswer(ws, message) {
     console.log('✅ Answer 已轉發給主播:', viewerData.streamerId);
 }
 
+// 主播切換鏡頭或螢幕時，轉發各視訊通道目前的用途給觀眾
+function handleVideoTrackRoles(ws, message) {
+    const broadcasterId = ws.broadcasterId;
+    const broadcaster = activeBroadcasters.get(broadcasterId);
+    const viewerData = allViewers.get(String(message.viewerId || ''));
+    if (ws._connectionRole !== 'broadcaster' ||
+        !broadcaster || broadcaster.ws !== ws ||
+        !viewerData || viewerData.streamerId !== broadcasterId ||
+        viewerData.connectionId !== message.connectionId ||
+        viewerData.ws.readyState !== WebSocket.OPEN) {
+        console.warn('[video_track_roles] 拒絕無效或過期的通道狀態:', broadcasterId, message.viewerId);
+        return;
+    }
+
+    sendJSON(viewerData.ws, {
+        type: 'video_track_roles',
+        videoTrackRoles: message.videoTrackRoles,
+        broadcasterId,
+        connectionId: message.connectionId
+    });
+}
+
 // 處理 ICE 候選
 function handleIceCandidate(ws, message) {
     const connectionId = message.connectionId;
     if (!message.candidate || !connectionId) {
         console.warn('[ice_candidate] 拒絕缺少 candidate 或 connectionId 的訊號');
         return;
-    }
-
-    function handleStreamTrackReset(ws, message) {
-        const broadcasterId = ws.broadcasterId;
-        const viewerId = String(message.viewerId || '');
-        const viewerData = allViewers.get(viewerId);
-        const broadcaster = activeBroadcasters.get(broadcasterId);
-
-        if (ws._connectionRole !== 'broadcaster' ||
-            !broadcasterId ||
-            !viewerId ||
-            !broadcaster ||
-            broadcaster.ws !== ws ||
-            !viewerData ||
-            viewerData.streamerId !== broadcasterId ||
-            viewerData.ws.readyState !== WebSocket.OPEN) {
-            return;
-        }
-
-        sendJSON(viewerData.ws, {
-            type: 'stream_track_reset',
-            broadcasterId,
-            viewerId
-        });
     }
 
     if (ws._connectionRole === 'broadcaster') {
