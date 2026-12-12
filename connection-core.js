@@ -124,5 +124,52 @@
         }
     }
 
-    return { PeerSession };
+    // ===== ICE 伺服器 =====
+    // 由伺服器提供(含短期有效的 TURN 帳密)；取得失敗時至少保留 STUN
+    let iceServers = [{ urls: 'stun:stun.l.google.com:19302' }];
+    let refreshTimer = null;
+
+    async function loadIceServers() {
+        if (!refreshTimer) {
+            // TURN 帳密 24 小時到期，長時間開著的頁面需要定期更新
+            refreshTimer = setInterval(loadIceServers, 6 * 60 * 60 * 1000);
+        }
+        try {
+            const response = await fetch('/api/ice-servers', { signal: AbortSignal.timeout(5000) });
+            if (!response.ok) {
+                throw new Error(`HTTP ${response.status}`);
+            }
+            iceServers = (await response.json()).iceServers;
+        } catch (error) {
+            console.warn('無法取得 ICE 伺服器設定，沿用目前的設定:', error);
+        }
+    }
+
+    // 測試備案用的網址參數：
+    //   ?relay=1    強制所有影音走 TURN
+    //   ?relay=443  強制所有影音走 443 埠的 TURN (模擬只開放 HTTPS 的防火牆)
+    function getRelayMode() {
+        return new URLSearchParams(window.location.search).get('relay');
+    }
+
+    function selectIceServers(servers, relayMode) {
+        if (relayMode !== '443') {
+            return servers;
+        }
+        return servers
+            .map(server => ({ ...server, urls: [].concat(server.urls).filter(url => url.startsWith('turns:')) }))
+            .filter(server => server.urls.length > 0);
+    }
+
+    function getRtcConfiguration() {
+        const relayMode = getRelayMode();
+        return {
+            iceServers: selectIceServers(iceServers, relayMode),
+            iceTransportPolicy: relayMode ? 'relay' : 'all',
+            bundlePolicy: 'max-bundle',
+            rtcpMuxPolicy: 'require'
+        };
+    }
+
+    return { PeerSession, loadIceServers, selectIceServers, getRtcConfiguration };
 });

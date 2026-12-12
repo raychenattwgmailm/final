@@ -6,6 +6,7 @@ const express = require('express');
 const path = require('path');
 const { v4: uuidv4 } = require('uuid');
 const Database = require('./database');
+const { buildIceServers } = require('./ice-servers');
 require('dotenv').config({ path: path.join(__dirname, '.env') });
 const isProduction = process.env.NODE_ENV === 'production';
 
@@ -136,6 +137,17 @@ class GhostUserManager {
 const ghostManager = new GhostUserManager();
 
 // 中間件設置
+// 靜態檔案由專案根目錄提供，因此必須擋下憑證私鑰與資料庫等不可公開的檔案
+const PRIVATE_FILES = /^\/(certs|ssl|node_modules)(\/|$)|\.(pem|key|pfx|crt|db|db-shm|db-wal|sqlite3?|log|bak)$/i;
+app.use((req, res, next) => {
+    let pathname;
+    try {
+        pathname = path.posix.normalize(decodeURIComponent(req.path).replace(/\\/g, '/'));
+    } catch {
+        return res.sendStatus(400);
+    }
+    return PRIVATE_FILES.test(pathname) ? res.sendStatus(404) : next();
+});
 app.use(express.static(path.join(__dirname)));
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
@@ -2005,6 +2017,12 @@ app.get('/api/chat/history', async (req, res) => {
     } catch (e) {
         res.status(500).json({ success:false, message:'取得聊天記錄失敗', error:e.message });
     }
+});
+
+// 提供瀏覽器建立 WebRTC 連線所需的 STUN / TURN 設定
+app.get('/api/ice-servers', (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    res.json({ iceServers: buildIceServers() });
 });
 
 // 獲取正在直播的用戶列表

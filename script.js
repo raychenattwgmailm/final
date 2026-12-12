@@ -266,69 +266,6 @@ const constraints = {
     }
 };
 
-// WebRTC 連接配置 - 增強 NAT 穿透和防火牆支援
-const rtcConfiguration = {
-    iceServers: [
-        // 多個 STUN 服務器提供冗餘 - Google 免費服務
-        { urls: 'stun:stun.l.google.com:19302' },
-        { urls: 'stun:stun1.l.google.com:19302' },
-        { urls: 'stun:stun2.l.google.com:19302' },
-        { urls: 'stun:stun3.l.google.com:19302' },
-        { urls: 'stun:stun4.l.google.com:19302' },
-        
-        // 其他供應商的 STUN 服務器
-        { urls: 'stun:stun.services.mozilla.com' },
-        { urls: 'stun:stun.stunprotocol.org:3478' },
-        { urls: 'stun:stun.cloudflare.com:3478' },
-        { urls: 'stun:stun.nextcloud.com:443' },
-        
-        // OpenRelay 免費 TURN 服務器 - UDP
-        {
-            urls: 'turn:openrelay.metered.ca:80',
-            username: 'openrelayproject',
-            credential: 'openrelayproject'
-        },
-        {
-            urls: 'turn:openrelay.metered.ca:443',
-            username: 'openrelayproject',
-            credential: 'openrelayproject'
-        },
-        // OpenRelay 免費 TURN 服務器 - TCP（防火牆友好）
-        {
-            urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-            username: 'openrelayproject',
-            credential: 'openrelayproject'
-        },
-        {
-            urls: 'turns:openrelay.metered.ca:443?transport=tcp',
-            username: 'openrelayproject',
-            credential: 'openrelayproject'
-        },
-        
-        // OpenRelay credentials are public shared demo credentials, not private TURN credentials.
-    ],
-    iceCandidatePoolSize: 32,           // 更大的候選池以處理複雜網路
-    bundlePolicy: 'max-bundle',         // 最大化束結策略減少延遲
-    rtcpMuxPolicy: 'require',           // 要求 RTCP 復用節省埠口
-    iceTransportPolicy: 'all',          // 允許所有傳輸類型（UDP/TCP）
-    
-    // 額外的企業級配置
-    enableDtlsSrtp: true,               // 啟用 DTLS-SRTP 加密
-    
-    // 針對嚴格 NAT 環境的優化
-    sdpSemantics: 'unified-plan',       // 使用統一計劃 SDP
-    
-    // ICE 連接參數優化
-    iceCheckingTimeout: 5000,           // ICE 檢查超時 5 秒
-    iceDisconnectedTimeout: 20000,      // ICE 斷線超時 20 秒
-    iceFailedTimeout: 30000,            // ICE 失敗超時 30 秒
-    iceRestartTimeout: 20000,           // ICE 重啟超時 20 秒
-    
-    // 強制使用 IPv4（避免 IPv6 問題）
-    iceTransportPolicy: 'all',
-    iceCandidatePoolSize: 32
-};
-
 // 統一初始化函數
 async function initializeBroadcaster() {
     console.log('🚀 開始初始化主播端...');
@@ -390,6 +327,7 @@ async function initializeBroadcaster() {
     }
     
     // 統一建立 WebSocket 連接（替代多個連接）
+    await LiveConnectionCore.loadIceServers();
     console.log('🔍 [DEBUG] 準備調用 connectToStreamingServer');
     connectToStreamingServer();
 
@@ -2712,7 +2650,7 @@ function createPeerConnection(viewerId) {
         }
 
         console.log('為觀眾', viewerId, '建立 WebRTC 連接');
-        const peerConnection = new RTCPeerConnection(rtcConfiguration);
+        const peerConnection = new RTCPeerConnection(LiveConnectionCore.getRtcConfiguration());
         const peerSession = new LiveConnectionCore.PeerSession(peerConnection);
         peerSessions.set(viewerId, peerSession);
         
@@ -2739,9 +2677,6 @@ function createPeerConnection(viewerId) {
                     console.log('🔄 伺服器反射候選 (STUN 通過 NAT)');
                 } else if (candidate.type === 'relay') {
                     console.log('🔀 中繼候選 (TURN 伺服器)');
-                    if (typeof addMessage === 'function') {
-                        addMessage('系統', '🔀 使用 TURN 中繼伺服器，可能因 NAT/防火牆限制');
-                    }
                 }
                 
                 streamingSocket.send(JSON.stringify({
@@ -3314,7 +3249,7 @@ function optimizeVideoSenderEncoding(sender, track, index) {
 function createOptimizedPeerConnection(viewerId) {
     try {
         console.log('為觀眾', viewerId, '建立優化的 WebRTC 連接');
-        const peerConnection = new RTCPeerConnection(rtcConfiguration);
+        const peerConnection = new RTCPeerConnection(LiveConnectionCore.getRtcConfiguration());
         
         // 添加本地串流軌道
         if (localStream) {
@@ -3760,7 +3695,7 @@ function createCohostPeerConnection(remoteBroadcasterId, connectionId) {
     }
 
     cohostRemoteBroadcasterId = String(remoteBroadcasterId);
-    cohostPeerConnection = new RTCPeerConnection(rtcConfiguration);
+    cohostPeerConnection = new RTCPeerConnection(LiveConnectionCore.getRtcConfiguration());
     cohostPeerSession = new LiveConnectionCore.PeerSession(cohostPeerConnection, connectionId);
     const activePeerConnection = cohostPeerConnection;
     const activePeerSession = cohostPeerSession;

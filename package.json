@@ -7,7 +7,7 @@
     "start": "node server.js",
     "dev": "nodemon server.js",
     "install-deps": "npm install",
-    "test": "node test/connection-core.test.js && node test/control-button-state.test.js && node test/participant-identity.test.js && node test/auto-live.test.js && node test/cohost-viewer-output.test.js && node test/live-connection.test.js && node test/multi-client.test.js",
+    "test": "node test/connection-core.test.js && node test/ice-servers.test.js && node test/control-button-state.test.js && node test/participant-identity.test.js && node test/auto-live.test.js && node test/cohost-viewer-output.test.js && node test/live-connection.test.js && node test/multi-client.test.js",
     "test:e2e": "node test/media-switching.e2e.js"
   },
   "keywords": [

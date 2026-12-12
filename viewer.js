@@ -55,6 +55,7 @@ document.addEventListener('DOMContentLoaded', async function() {
     console.log('🔍 [DEBUG] 載入用戶後的 currentUser:', currentUser);
     
     await loadAvailableBroadcasters();
+    await LiveConnectionCore.loadIceServers();
     connectWebSocket();
     setupEventListeners();
     setupMobileMenu();
@@ -1260,69 +1261,7 @@ function initializePeerConnection() {
     const audioButton = document.getElementById('remoteAudioToggleBtn');
     if (audioButton) audioButton.onclick = toggleRemoteAudio;
     
-    const configuration = {
-        iceServers: [
-                    // 多個 STUN 服務器提供冗餘 - Google 免費服務
-            { urls: 'stun:stun.l.google.com:19302' },
-                    { urls: 'stun:stun1.l.google.com:19302' },
-                    { urls: 'stun:stun2.l.google.com:19302' },
-                    { urls: 'stun:stun3.l.google.com:19302' },
-                    { urls: 'stun:stun4.l.google.com:19302' },
-                    
-                    // 其他供應商的 STUN 服務器
-                    { urls: 'stun:stun.services.mozilla.com' },
-                    { urls: 'stun:stun.stunprotocol.org:3478' },
-                    { urls: 'stun:stun.cloudflare.com:3478' },
-                    { urls: 'stun:stun.nextcloud.com:443' },
-                    
-                    // OpenRelay 免費 TURN 服務器 - UDP
-                    {
-                        urls: 'turn:openrelay.metered.ca:80',
-                        username: 'openrelayproject',
-                        credential: 'openrelayproject'
-                    },
-                    {
-                        urls: 'turn:openrelay.metered.ca:443',
-                        username: 'openrelayproject',
-                        credential: 'openrelayproject'
-                    },
-                    // OpenRelay 免費 TURN 服務器 - TCP（防火牆友好）
-                    {
-                        urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-                        username: 'openrelayproject',
-                        credential: 'openrelayproject'
-                    },
-                    {
-                        urls: 'turns:openrelay.metered.ca:443?transport=tcp',
-                        username: 'openrelayproject',
-                        credential: 'openrelayproject'
-                    },
-                    
-                    // OpenRelay credentials are public shared demo credentials, not private TURN credentials.
-                ],
-                iceCandidatePoolSize: 32,           // 更大的候選池以處理複雜網路
-                bundlePolicy: 'max-bundle',         // 最大化束結策略減少延遲
-                rtcpMuxPolicy: 'require',           // 要求 RTCP 復用節省埠口
-                iceTransportPolicy: 'all',          // 允許所有傳輸類型（UDP/TCP）
-                
-                // 額外的企業級配置
-                enableDtlsSrtp: true,               // 啟用 DTLS-SRTP 加密
-                
-                // 針對嚴格 NAT 環境的優化
-                sdpSemantics: 'unified-plan',       // 使用統一計劃 SDP
-                
-                // ICE 連接參數優化
-                iceCheckingTimeout: 5000,           // ICE 檢查超時 5 秒
-                iceDisconnectedTimeout: 20000,      // ICE 斷線超時 20 秒
-                iceFailedTimeout: 30000,            // ICE 失敗超時 30 秒
-                iceRestartTimeout: 20000,           // ICE 重啟超時 20 秒
-                
-                // 強制使用 IPv4（避免 IPv6 問題）
-                iceTransportPolicy: 'all',
-                iceCandidatePoolSize: 32
-    };
-    
-    peerConnection = new RTCPeerConnection(configuration);
+    peerConnection = new RTCPeerConnection(LiveConnectionCore.getRtcConfiguration());
     const activePeerConnection = peerConnection;
     peerSession = new LiveConnectionCore.PeerSession(peerConnection, null);
     const activePeerSession = peerSession;
