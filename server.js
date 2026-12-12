@@ -2778,11 +2778,19 @@ httpServer.listen(HTTP_PORT, '0.0.0.0', () => {
     console.log(`🌍 外網訪問(Cloudflare Tunnel): https://www.vibelo.live`);
     console.log(`🔌 WebSocket 外網訪問(Cloudflare Tunnel): wss://www.vibelo.live`);
 
-    // 在HTTP服務器上創建WebSocket服務器（Tunnel 會把外網 wss 轉發成 origin 的 ws 升級）
-    wss = new WebSocket.Server({ server: httpServer });
+    // HTTP 與 HTTPS 共用同一個 WebSocket 服務，兩種網址的主持人與觀眾才能互相連線
+    // （Tunnel 會把外網 wss 轉發成 origin 的 ws 升級，走 HTTP 這一邊）
+    wss = new WebSocket.Server({ noServer: true });
+    const handleUpgrade = (req, socket, head) => {
+        wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
+    };
+    httpServer.on('upgrade', handleUpgrade);
+    if (httpsServer) {
+        httpsServer.on('upgrade', handleUpgrade);
+    }
     wss.setMaxListeners(20);
     setupWebSocketHandlers();
-    console.log('✅ WebSocket服務器已在HTTP服務器上啟動');
+    console.log(`✅ WebSocket服務器已啟動（${httpsServer ? 'HTTP + HTTPS' : 'HTTP'}）`);
 });
 
 // 如有 SSL 證書則額外啟動 HTTPS（可選）
