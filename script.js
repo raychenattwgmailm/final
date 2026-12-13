@@ -5,7 +5,6 @@ let isStreaming = false;
 let isStartingStream = false;
 let isVideoEnabled = false;
 let isAudioEnabled = false;
-let currentFacingMode = 'user'; // 'user' or 'environment'
 let streamStartTime = null;
 let durationInterval = null;
 let messageCount = 0;
@@ -164,6 +163,7 @@ function populateDeviceSelect(selectEl, devices, type, placeholder) {
         return null;
     }
 
+    const existingValue = selectEl.value; // 必須在清空選項前讀取
     // 清空現有選項
     selectEl.innerHTML = '';
     console.log(`✅ 已清空 ${placeholder} 選擇器`);
@@ -180,7 +180,7 @@ function populateDeviceSelect(selectEl, devices, type, placeholder) {
     }
 
     const storedId = getStoredDeviceId(type);
-    const existingValue = selectEl.value;
+    const activeId = getActiveDeviceId(type);
     const deviceIds = devices.map(device => device.deviceId || '');
 
     console.log(`📋 ${placeholder} 裝置列表:`, devices.map(d => ({
@@ -199,23 +199,22 @@ function populateDeviceSelect(selectEl, devices, type, placeholder) {
     console.log(`✅ 已添加 ${devices.length} 個${placeholder}選項`);
 
     // 選擇優先的設備
-    const preferredId = [storedId, existingValue].find(id => id && deviceIds.includes(id));
+    // 使用中的裝置 > 使用者上次選的裝置 > 選單原本的值
+    const preferredId = [activeId, storedId, existingValue].find(id => id && deviceIds.includes(id));
     if (preferredId) {
         selectEl.value = preferredId;
         console.log(`✅ ${placeholder}已選擇儲存的裝置:`, preferredId);
     } else if (devices.length > 0) {
-        selectEl.selectedIndex = 0;
-        const firstDevice = devices[0];
-        console.log(`✅ ${placeholder}已選擇第一個裝置:`, firstDevice.label || firstDevice.deviceId);
+        // 沒有任何紀錄時用第一個裝置；手機常把後鏡頭排在最前面，所以攝影機優先用前鏡頭
+        const frontIndex = type === 'camera'
+            ? devices.findIndex(device => /front|user|前/i.test(device.label || ''))
+            : -1;
+        selectEl.selectedIndex = Math.max(frontIndex, 0);
+        console.log(`✅ ${placeholder}已選擇預設裝置:`, selectEl.value);
     }
 
-    const finalValue = selectEl.value || null;
-    if (finalValue) {
-        rememberDeviceSelection(type, finalValue);
-        console.log(`💾 已儲存 ${placeholder} 選擇:`, finalValue);
-    }
-
-    return finalValue;
+    // 這裡只是更新清單，不寫入偏好；裝置暫時拔除後重新接回，才能回到使用者選的裝置
+    return selectEl.value || null;
 }
 
 // 控制直播開始延遲訊息的計時器，避免停止後又被延遲任務喚起
@@ -273,6 +272,7 @@ async function initializeBroadcaster() {
     updateVideoControlUI();
     updateScreenControlUI();
     updateTabAudioControlUI();
+    hideUnsupportedControls();
     
     // 等待 DOM 完全載入
     if (document.readyState !== 'complete') {
@@ -368,24 +368,30 @@ async function initializeBroadcaster() {
 // 主初始化
 document.addEventListener('DOMContentLoaded', initializeBroadcaster);
 
-// 檢查音訊輸出端支援
-function checkAudioOutputSupport() {
-    const localVideo = document.getElementById('localVideo');
-    if (!localVideo.setSinkId) {
-        addMessage('系統', '⚠️ 您的瀏覽器不支援音訊輸出端切換功能，將使用預設輸出端');
-        console.warn('瀏覽器不支援 setSinkId API');
-        return false;
+// 音訊輸出端只影響主持人聽到的聲音，也就是對方主播的聲音；本機預覽永遠是靜音的
+function supportsAudioOutputSelection() {
+    const cohostVideo = document.getElementById('cohostVideo');
+    return Boolean(cohostVideo && typeof cohostVideo.setSinkId === 'function');
+}
+
+async function applyAudioOutput(deviceId) {
+    if (supportsAudioOutputSelection()) {
+        await document.getElementById('cohostVideo').setSinkId(deviceId === 'default' ? '' : deviceId);
     }
-    
-    // 檢查是否支援音訊輸出端列舉
-    if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
-        addMessage('系統', '⚠️ 您的瀏覽器不支援裝置列舉功能');
-        console.warn('瀏覽器不支援 enumerateDevices API');
-        return false;
-    }
-    
-    console.log('音訊輸出端功能支援正常');
-    return true;
+}
+
+// 手機瀏覽器缺少部分功能，隱藏不能用的控制項，避免按了沒有反應
+function hideUnsupportedControls() {
+    const hide = (id, hidden) => {
+        const element = document.getElementById(id);
+        if (element) element.hidden = hidden;
+    };
+    const canShareDisplay = Boolean(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia);
+    hide('screenBtn', !canShareDisplay);
+    hide('tabAudioBtn', !canShareDisplay);
+    hide('displayShareHint', canShareDisplay);
+    hide('audioOutputGroup', !supportsAudioOutputSelection());
+    hide('previewFullscreenBtn', !document.fullscreenEnabled);
 }
 
 // 載入可用裝置
@@ -471,20 +477,9 @@ async function loadDevices(forceRefresh = false) {
             selectedOutput = populateDeviceSelect(audioOutputSelect, audioOutputs, 'audioOutput', '音訊輸出端');
         }
 
-        if (selectedCamera) {
-            rememberDeviceSelection('camera', selectedCamera);
-        }
-        if (selectedMicrophone) {
-            rememberDeviceSelection('microphone', selectedMicrophone);
-        }
-        if (selectedOutput) {
-            rememberDeviceSelection('audioOutput', selectedOutput);
-            currentAudioOutput = selectedOutput;
-        } else if (!currentAudioOutput) {
-            currentAudioOutput = 'default';
-        }
-
+        currentAudioOutput = selectedOutput || 'default';
         window.currentAudioOutput = currentAudioOutput;
+        await applyAudioOutput(currentAudioOutput).catch(error => console.warn('套用音訊輸出端失敗:', error));
 
         console.log('📊 設備檢測完成:', {
             攝影機: cameras.length,
@@ -546,8 +541,6 @@ async function initializeDeviceSelectors(forceRefresh = false) {
         window.__deviceChangeListenerRegistered = true;
         console.log('🔄 已註冊裝置變更監聽器');
     }
-
-    checkAudioOutputSupport();
 }
 
 // ===== 來源共用工具 =====
@@ -893,6 +886,37 @@ function updateLocalPreviewUI() {
     }
 }
 
+// 目前實際使用中的裝置 (可能與選單不同)
+function getActiveDeviceId(type) {
+    const track = type === 'camera' ? getLiveTrack(currentCameraStream, 'video')
+        : type === 'microphone' ? getLiveTrack(currentMicStream, 'audio')
+            : null;
+    return track ? track.getSettings().deviceId || null : null;
+}
+
+// 讓選單顯示實際使用中的裝置
+function syncDeviceSelect(type) {
+    const selectEl = document.getElementById(`${type}Select`);
+    const activeId = getActiveDeviceId(type);
+    if (selectEl && activeId && Array.from(selectEl.options).some(option => option.value === activeId)) {
+        selectEl.value = activeId;
+    }
+}
+
+// 開啟指定的裝置；該裝置已不存在時，改用瀏覽器挑選的裝置
+async function openDevice(kind, constraints) {
+    const request = value => navigator.mediaDevices.getUserMedia({ video: false, audio: false, [kind]: value });
+    try {
+        return await request(constraints);
+    } catch (error) {
+        if (!constraints.deviceId || !['OverconstrainedError', 'NotFoundError'].includes(error.name)) {
+            throw error;
+        }
+        const { deviceId, ...rest } = constraints;
+        return request(rest);
+    }
+}
+
 // 擷取攝影機。只會動到攝影機，不影響麥克風、螢幕與分頁聲音。
 let cameraCaptureId = 0;
 
@@ -904,10 +928,7 @@ async function captureCamera() {
 
     let stream;
     try {
-        stream = await navigator.mediaDevices.getUserMedia({
-            video: getConstraints().video,
-            audio: false
-        });
+        stream = await openDevice('video', getConstraints().video);
     } catch (error) {
         if (captureId !== cameraCaptureId) return; // 已有較新的擷取要求
         throw error;
@@ -918,6 +939,7 @@ async function captureCamera() {
     }
 
     currentCameraStream = stream;
+    syncDeviceSelect('camera');
     const track = stream.getVideoTracks()[0];
     track.enabled = isVideoEnabled;
     track.addEventListener('ended', () => {
@@ -938,10 +960,7 @@ async function captureMicrophone() {
 
     let stream;
     try {
-        stream = await navigator.mediaDevices.getUserMedia({
-            video: false,
-            audio: getConstraints().audio
-        });
+        stream = await openDevice('audio', getConstraints().audio);
     } catch (error) {
         if (captureId !== microphoneCaptureId) return; // 已有較新的擷取要求
         throw error;
@@ -953,6 +972,7 @@ async function captureMicrophone() {
 
     stopMediaStream(currentMicStream);
     currentMicStream = stream;
+    syncDeviceSelect('microphone');
     const track = stream.getAudioTracks()[0];
     track.enabled = isAudioEnabled;
     track.addEventListener('ended', () => {
@@ -1019,46 +1039,13 @@ async function startStream() {
 
         console.log('直播流已啟動，YouTube音訊將通過系統音效混入');
 
-        // 設置音訊輸出端（如果已選擇）
+        // 確保預覽播放
         const localVideo = document.getElementById('localVideo');
-        if (currentAudioOutput && currentAudioOutput !== 'default') {
-            try {
-                if (localVideo.setSinkId) {
-                    await localVideo.setSinkId(currentAudioOutput);
-                    console.log('已設置音訊輸出端:', currentAudioOutput);
-                    
-                    // 獲取裝置名稱並顯示
-                    const devices = await navigator.mediaDevices.enumerateDevices();
-                    const selectedDevice = devices.find(device => 
-                        device.kind === 'audiooutput' && device.deviceId === currentAudioOutput
-                    );
-                    const deviceName = selectedDevice ? selectedDevice.label : '預設音訊輸出端';
-                    addMessage('系統', `🔊 音訊輸出端已設置為: ${deviceName}`);
-                    
-                    // 確保音訊播放
-                    try {
-                        if (localVideo.srcObject) await localVideo.play();
-                        console.log('音訊已開始播放');
-                    } catch (playError) {
-                        console.warn('自動播放失敗:', playError);
-                        addMessage('系統', '⚠️ 請點擊視訊畫面以開始播放音訊');
-                    }
-                }
-            } catch (error) {
-                console.warn('設置音訊輸出端失敗:', error);
-                addMessage('系統', '⚠️ 音訊輸出端設置失敗，使用預設輸出端');
-            }
-        } else {
-            // addMessage('系統', '🔊 使用預設音訊輸出端');
-            
-            // 確保音訊播放
-            try {
-                if (localVideo.srcObject) await localVideo.play();
-                console.log('音訊已開始播放');
-            } catch (playError) {
-                console.warn('自動播放失敗:', playError);
-                addMessage('系統', '⚠️ 請點擊視訊畫面以開始播放音訊');
-            }
+        try {
+            if (localVideo.srcObject) await localVideo.play();
+        } catch (playError) {
+            console.warn('自動播放失敗:', playError);
+            addMessage('系統', '⚠️ 請點擊視訊畫面以開始播放');
         }
 
         // 更新 UI 狀態
@@ -1182,14 +1169,14 @@ function getConstraints() {
     return {
         video: {
             ...quality,
-            facingMode: currentFacingMode,
-            deviceId: selectedCameraId || undefined
+            // 指定了裝置就只看裝置。若同時要求前鏡頭，手機上選後鏡頭會被抵銷而切不過去
+            ...(selectedCameraId ? { deviceId: { exact: selectedCameraId } } : { facingMode: 'user' })
         },
         audio: {
             echoCancellation: true,
             noiseSuppression: true,
             autoGainControl: true,
-            deviceId: selectedMicrophoneId || undefined
+            ...(selectedMicrophoneId ? { deviceId: { exact: selectedMicrophoneId } } : {})
         }
     };
 }
@@ -1249,22 +1236,6 @@ async function toggleAudio() {
     }
 
     addMessage('系統', isAudioEnabled ? '🎤 麥克風已開啟' : '🎤 麥克風已關閉');
-    await updateLocalStreamComposition();
-}
-
-// 切換鏡頭
-async function switchCamera() {
-    currentFacingMode = currentFacingMode === 'user' ? 'environment' : 'user';
-    try {
-        await captureCamera();
-        const cameraType = currentFacingMode === 'user' ? '前鏡頭' : '後鏡頭';
-        addMessage('系統', `🔄 已切換到${cameraType}`);
-    } catch (error) {
-        console.error('切換鏡頭失敗:', error);
-        isVideoEnabled = false;
-        updateVideoControlUI();
-        addMessage('系統', '❌ 鏡頭切換失敗');
-    }
     await updateLocalStreamComposition();
 }
 
@@ -1508,218 +1479,68 @@ async function switchVideoDevice() {
         return;
     }
 
-    rememberDeviceSelection('camera', cameraSelect.value);
+    const requestedId = cameraSelect.value;
+    const previousId = getActiveDeviceId('camera');
+    rememberDeviceSelection('camera', requestedId);
+
+    // 鏡頭沒有開啟時只記住選擇，下次開啟時使用
+    if (!isVideoEnabled && !previousId) {
+        addMessage('系統', '📹 已選擇攝影機，開啟攝影機後生效');
+        return;
+    }
 
     try {
         await captureCamera();
-        addMessage('系統', '📹 攝影機已切換');
+        const activeId = getActiveDeviceId('camera');
+        addMessage('系統', !activeId || activeId === requestedId
+            ? '📹 攝影機已切換'
+            : '⚠️ 找不到所選的攝影機，已改用其他攝影機');
     } catch (error) {
         console.error('攝影機切換失敗:', error);
-        isVideoEnabled = false;
-        updateVideoControlUI();
-        addMessage('系統', '❌ 攝影機切換失敗');
+        addMessage('系統', `❌ 攝影機切換失敗，可能正被其他程式使用 (${error.name})`);
+        // 手機一次只能開一支鏡頭，切換前必須先關掉舊的；失敗時把舊的開回來
+        const restored = Boolean(previousId) && cameraSelect.value === requestedId && await restoreCamera(previousId);
+        if (!restored && !getLiveTrack(currentCameraStream, 'video')) {
+            isVideoEnabled = false;
+            updateVideoControlUI();
+        }
     }
     await updateLocalStreamComposition();
 }
 
-// 檢查當前音訊輸出端狀態
-async function checkAudioOutputStatus() {
+async function restoreCamera(deviceId) {
+    document.getElementById('cameraSelect').value = deviceId;
+    rememberDeviceSelection('camera', deviceId);
     try {
-        const localVideo = document.getElementById('localVideo');
-        
-        if (!localVideo.setSinkId) {
-            addMessage('系統', '⚠️ 瀏覽器不支援音訊輸出端切換');
-            return;
-        }
-        
-        // 獲取當前音訊輸出端
-        const currentSinkId = localVideo.sinkId || 'default';
-        
-        // 獲取所有音訊輸出端
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        const audioOutputs = devices.filter(device => device.kind === 'audiooutput');
-        
-        // 找到當前使用的輸出端
-        const currentDevice = audioOutputs.find(device => device.deviceId === currentSinkId);
-        const deviceName = currentDevice ? currentDevice.label : '預設音訊輸出端';
-        
-        // 檢查音訊軌道狀態
-        const audioTracks = localStream ? localStream.getAudioTracks() : [];
-        const enabledTracks = audioTracks.filter(track => track.enabled);
-        
-        let statusMessage = `🔊 當前音訊輸出端: ${deviceName}\n`;
-        statusMessage += `📊 音訊軌道: ${audioTracks.length} 個 (${enabledTracks.length} 個啟用)\n`;
-        statusMessage += `▶️ 播放狀態: ${localVideo.paused ? '暫停' : '播放中'}\n`;
-        statusMessage += `🔊 音量: ${Math.round(localVideo.volume * 100)}%`;
-        
-        addMessage('系統', statusMessage);
-        
-        console.log('音訊輸出端狀態:', {
-            sinkId: currentSinkId,
-            deviceName: deviceName,
-            audioTracks: audioTracks.length,
-            enabledTracks: enabledTracks.length,
-            paused: localVideo.paused,
-            volume: localVideo.volume
-        });
-        
+        await captureCamera();
+        return true;
     } catch (error) {
-        console.error('檢查音訊輸出端狀態失敗:', error);
-        addMessage('系統', '❌ 檢查音訊輸出端狀態失敗');
-    }
-}
-
-// 測試音訊輸出端
-async function testAudioOutput() {
-    try {
-        const selectedOutputId = document.getElementById('audioOutputSelect').value;
-        const localVideo = document.getElementById('localVideo');
-        
-        if (!localVideo.setSinkId) {
-            addMessage('系統', '⚠️ 您的瀏覽器不支援音訊輸出端切換功能');
-            return;
-        }
-
-        // 如果正在直播，使用實際的視訊元素測試
-        if (isStreaming && localStream) {
-            try {
-                // 切換到選擇的音訊輸出端
-                await localVideo.setSinkId(selectedOutputId);
-                
-                // 獲取裝置名稱
-                const devices = await navigator.mediaDevices.enumerateDevices();
-                const selectedDevice = devices.find(device => 
-                    device.kind === 'audiooutput' && device.deviceId === selectedOutputId
-                );
-                const deviceName = selectedDevice ? selectedDevice.label : '預設音訊輸出端';
-                
-                addMessage('系統', `🔊 正在測試音訊輸出端: ${deviceName}`);
-                
-                // 確保視訊播放
-                if (localVideo.paused) {
-                    await localVideo.play();
-                }
-                
-                // 3秒後恢復原來的輸出端
-                setTimeout(async () => {
-                    if (currentAudioOutput && currentAudioOutput !== 'default') {
-                        await localVideo.setSinkId(currentAudioOutput);
-                    }
-                    addMessage('系統', '🔊 音訊測試完成，已恢復原輸出端');
-                }, 3000);
-                
-            } catch (error) {
-                console.error('音訊測試失敗:', error);
-                addMessage('系統', '❌ 音訊測試失敗: ' + error.message);
-            }
-        } else {
-            // 如果沒有直播，創建測試音訊
-            const audioContext = new (window.AudioContext || window.webkitAudioContext)();
-            const oscillator = audioContext.createOscillator();
-            const gainNode = audioContext.createGain();
-            
-            oscillator.connect(gainNode);
-            gainNode.connect(audioContext.destination);
-            
-            oscillator.frequency.setValueAtTime(440, audioContext.currentTime); // A4 音符
-            gainNode.gain.setValueAtTime(0.1, audioContext.currentTime); // 降低音量
-            
-            oscillator.start();
-            
-            // 播放 1 秒後停止
-            setTimeout(() => {
-                oscillator.stop();
-                addMessage('系統', '🔊 音訊測試完成');
-            }, 1000);
-        }
-        
-    } catch (error) {
-        console.error('音訊測試失敗:', error);
-        addMessage('系統', '❌ 音訊測試失敗');
+        console.error('無法恢復原本的攝影機:', error);
+        return false;
     }
 }
 
 // 切換音訊輸出端
 async function switchAudioOutput() {
+    const audioOutputSelect = document.getElementById('audioOutputSelect');
+    if (!audioOutputSelect) {
+        console.warn('找不到音訊輸出選擇器');
+        return;
+    }
+
+    const selectedOutputId = audioOutputSelect.value;
     try {
-        const audioOutputSelect = document.getElementById('audioOutputSelect');
-        if (!audioOutputSelect) {
-            console.warn('找不到音訊輸出選擇器');
-            return;
-        }
-
-        const selectedOutputId = audioOutputSelect.value;
-        rememberDeviceSelection('audioOutput', selectedOutputId);
-        const localVideo = document.getElementById('localVideo');
-        
-        // 檢查瀏覽器是否支援 setSinkId
-        if (!localVideo.setSinkId) {
-            addMessage('系統', '⚠️ 您的瀏覽器不支援音訊輸出端切換功能');
-            return;
-        }
-
-        if (!isStreaming) {
-            currentAudioOutput = selectedOutputId;
-            addMessage('系統', '🔊 音訊輸出端已設定，開始直播後生效');
-            return;
-        }
-
-        // 切換音訊輸出端
-        await localVideo.setSinkId(selectedOutputId);
-        currentAudioOutput = selectedOutputId;
-        
-        // 獲取裝置名稱
-        const devices = await navigator.mediaDevices.enumerateDevices();
-        const selectedDevice = devices.find(device => 
-            device.kind === 'audiooutput' && device.deviceId === selectedOutputId
-        );
-        const deviceName = selectedDevice ? selectedDevice.label : '預設音訊輸出端';
-        
-        addMessage('系統', `🔊 音訊輸出端已切換至: ${deviceName}`);
-        
-        console.log('音訊輸出端已切換至:', deviceName, 'ID:', selectedOutputId);
-        
-        // 確保音訊播放
-        if (localVideo.paused) {
-            try {
-                await localVideo.play();
-                console.log('音訊已開始播放');
-                addMessage('系統', '▶️ 音訊已開始播放');
-            } catch (error) {
-                console.warn('自動播放失敗:', error);
-                addMessage('系統', '⚠️ 請點擊視訊畫面以開始播放音訊');
-            }
-        } else {
-            console.log('視訊已在播放中');
-        }
-        
-        // 檢查音訊軌道狀態
-        const audioTracks = localStream ? localStream.getAudioTracks() : [];
-        const enabledTracks = audioTracks.filter(track => track.enabled);
-        console.log('音訊軌道狀態:', {
-            total: audioTracks.length,
-            enabled: enabledTracks.length,
-            tracks: audioTracks.map(track => ({
-                id: track.id,
-                enabled: track.enabled,
-                readyState: track.readyState
-            }))
-        });
-        
+        await applyAudioOutput(selectedOutputId);
     } catch (error) {
         console.error('切換音訊輸出端失敗:', error);
-        
-        let errorMessage = '切換音訊輸出端失敗: ';
-        if (error.name === 'NotAllowedError') {
-            errorMessage += '請允許存取音訊輸出端權限';
-        } else if (error.name === 'NotFoundError') {
-            errorMessage += '找不到指定的音訊輸出端';
-        } else {
-            errorMessage += error.message;
-        }
-        
-        addMessage('系統', '❌ ' + errorMessage);
+        audioOutputSelect.value = currentAudioOutput || 'default';
+        addMessage('系統', `❌ 切換音訊輸出端失敗 (${error.name})`);
+        return;
     }
+    currentAudioOutput = selectedOutputId;
+    window.currentAudioOutput = selectedOutputId;
+    rememberDeviceSelection('audioOutput', selectedOutputId);
+    addMessage('系統', `🔊 音訊輸出端已切換至: ${audioOutputSelect.selectedOptions[0]?.textContent || '預設音訊輸出端'}`);
 }
 
 // 切換音訊裝置
@@ -1738,7 +1559,9 @@ async function switchAudioDevice() {
     } catch (error) {
         // 擷取失敗時仍保留原本的麥克風
         console.error('麥克風切換失敗:', error);
-        addMessage('系統', '❌ 麥克風切換失敗');
+        syncDeviceSelect('microphone');
+        rememberDeviceSelection('microphone', microphoneSelect.value);
+        addMessage('系統', `❌ 麥克風切換失敗，可能正被其他程式使用 (${error.name})`);
     }
     await updateLocalStreamComposition();
 }

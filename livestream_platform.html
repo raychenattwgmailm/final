@@ -194,25 +194,27 @@
                 </button>
             </div>
 
+            <p class="control-hint" id="displayShareHint" hidden>此瀏覽器不支援分享螢幕與背景音樂，請改用電腦版 Chrome 或 Edge。</p>
+
             <div class="device-selection">
                 <div class="select-group">
                     <label><i class="fas fa-camera"></i> 攝影機</label>
                     <select id="cameraSelect" onchange="switchVideoDevice()">
-                        <option>載入中...</option>
+                        <option value="">載入中...</option>
                     </select>
                 </div>
 
                 <div class="select-group">
                     <label><i class="fas fa-microphone"></i> 麥克風</label>
                     <select id="microphoneSelect" onchange="switchAudioDevice()">
-                        <option>載入中...</option>
+                        <option value="">載入中...</option>
                     </select>
                 </div>
 
-                <div class="select-group">
+                <div class="select-group" id="audioOutputGroup">
                     <label><i class="fas fa-volume-up"></i> 音訊輸出</label>
                     <select id="audioOutputSelect" onchange="switchAudioOutput()">
-                        <option>載入中...</option>
+                        <option value="">載入中...</option>
                     </select>
                 </div>
             </div>

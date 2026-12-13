@@ -1869,3 +1869,146 @@
         left: 8px !important;
     }
 }
+
+/* ===== 手機與平板版面修正 ===== */
+@media (max-width: 1024px), (max-height: 500px) and (orientation: landscape) {
+    /* 影片 → 禮物 → 聊天室；minmax(0, …) 讓內容不會把版面撐得比螢幕寬 */
+    .viewer-container {
+        grid-template-columns: minmax(0, 1fr);
+        grid-template-rows: none;
+        height: auto;
+    }
+
+    .viewer-container > .video-section { order: 1; }
+    .viewer-container > .gift-sidebar { order: 2; }
+    .viewer-container > .chat-section { order: 3; }
+}
+
+@media (max-width: 767px) {
+    /* 導航欄固定在最上方，內容要讓出它的高度 */
+    .viewer-container:not(.theater-mode) {
+        margin-top: 4.25rem;
+        margin-bottom: 1rem;
+    }
+
+    .viewer-container:not(:fullscreen) .stream-video {
+        height: auto !important;
+        min-height: 0 !important;
+        max-height: none !important;
+    }
+
+    .navbar .user-avatar {
+        flex: none;
+        width: 44px;
+        height: 44px;
+    }
+
+    /* 小於 16px 時，iPhone 點選輸入框會自動放大整個頁面 */
+    .chat-section .chat-input {
+        font-size: 16px !important;
+        padding: 0.5rem 1rem !important;
+    }
+
+    .chat-section .chat-header {
+        font-size: 15px !important;
+        padding: 8px !important;
+    }
+
+    .stream-header .stream-title,
+    .stream-header .status-text,
+    .stream-header .viewer-count {
+        font-size: 13px !important;
+    }
+
+    .stream-header .streamer-info {
+        margin-bottom: 4px !important;
+    }
+}
+
+/* 手機橫放：左邊影片、右邊聊天室 */
+@media (max-height: 500px) and (orientation: landscape) {
+    .viewer-container:not(.theater-mode):not(:fullscreen) {
+        grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr);
+        grid-template-rows: auto 1fr;
+        gap: 0.75rem;
+        margin-top: 4.5rem;
+        margin-bottom: 0.75rem;
+    }
+
+    .viewer-container:not(.theater-mode):not(:fullscreen) > .video-section {
+        grid-column: 1;
+        height: auto;
+        padding: 0.5rem;
+    }
+
+    .viewer-container:not(.theater-mode):not(:fullscreen) > .gift-sidebar {
+        grid-column: 1;
+        align-self: start;
+    }
+
+    .viewer-container:not(.theater-mode):not(:fullscreen) > .chat-section {
+        grid-column: 2;
+        grid-row: 1 / span 2;
+        position: sticky !important;
+        top: 4.5rem;
+        align-self: start;
+        height: calc(100vh - 5.5rem) !important;
+        min-height: 0 !important;
+        max-height: none !important;
+    }
+
+    .navbar {
+        position: fixed;
+        left: 0;
+        right: 0;
+        padding: 0.3rem 0;
+    }
+}
+
+/* 送出按鈕不可被輸入框擠扁 */
+.chat-section .chat-input { min-width: 0; }
+.chat-section .send-button { flex: none; }
+
+/* 直放手機的劇院模式：聊天室放在影片下方，不蓋住畫面 */
+@media (max-width: 767px) and (orientation: portrait) {
+    .viewer-container:not(:fullscreen) .chat-section {
+        margin-top: 0 !important;
+    }
+
+    .viewer-container.theater-mode:not(:fullscreen) .chat-section {
+        position: relative !important;
+        top: auto !important;
+        right: auto !important;
+        width: 100% !important;
+        height: 45vh !important;
+        margin-top: 0.75rem !important;
+    }
+}
+
+/* 橫放手機的劇院模式：影片佔滿整個螢幕 (iPhone 不支援網頁全螢幕時也會用到) */
+@media (max-height: 500px) and (orientation: landscape) {
+    body:has(.viewer-container.theater-mode) .navbar,
+    .viewer-container.theater-mode .stream-header {
+        display: none !important;
+    }
+
+    .viewer-container.theater-mode:not(:fullscreen) {
+        height: auto !important;
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+
+    .viewer-container.theater-mode:not(:fullscreen) .stream-video {
+        height: 100vh !important;
+        height: 100dvh !important;
+        aspect-ratio: auto !important;
+        border-radius: 0 !important;
+    }
+
+    .viewer-container.theater-mode:not(:fullscreen) .chat-section {
+        top: 0.5rem !important;
+        right: 0.5rem !important;
+        height: calc(100vh - 1rem) !important;
+        max-height: none !important;
+    }
+}

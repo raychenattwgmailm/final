@@ -239,7 +239,7 @@
 
 .top-up-options {
     display: grid;
-    grid-template-columns: repeat(2, 1);
+    grid-template-columns: repeat(2, 1fr);
     gap: 15px;
     margin-top: 20px;
 }
@@ -271,4 +271,40 @@
 .price {
     color: #666;
     font-size: 0.9rem;
+}
+
+/* 平板與手機：禮物改成影片下方的橫列，不再浮在畫面與按鈕上面 */
+@media (max-width: 1024px), (max-height: 500px) and (orientation: landscape) {
+    .gift-sidebar {
+        position: static;
+        transform: none;
+        flex-flow: row wrap;
+        justify-content: space-around;
+        gap: 8px;
+        padding: 10px;
+        min-width: 0;
+    }
+
+    .wallet-balance {
+        flex: 1 0 100%;
+        padding: 6px 10px;
+    }
+
+    .gift-btn {
+        flex-direction: column;
+        gap: 3px;
+        width: 64px;
+        height: 56px;
+        border-radius: 14px;
+    }
+
+    /* 觸控螢幕沒有「滑過」狀態，價格直接顯示 */
+    .gift-btn .gift-price {
+        position: static;
+        transform: none;
+        padding: 0;
+        font-size: 11px;
+        background: none;
+        opacity: 1;
+    }
 }

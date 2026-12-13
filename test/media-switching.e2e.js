@@ -70,17 +70,51 @@ function installFakeMedia(isSecondHost) {
     }
     const deviceOf = constraint => {
         const id = constraint && constraint.deviceId;
-        return (id && (id.exact || id.ideal || id)) || '';
+        return { exact: id && id.exact, ideal: id && (id.ideal || (typeof id === 'string' ? id : '')) };
     };
-    window.__fake = { displayMode: 'screen', denyCamera: false, denyDisplay: false, lastDisplay: null, gumCalls: [] };
-    const devices = navigator.mediaDevices;
-    devices.enumerateDevices = async () => [
-        { kind: 'videoinput', deviceId: 'cam1', label: 'cam1' },
-        { kind: 'videoinput', deviceId: 'cam2', label: 'cam2' },
+    // 與手機相同：第一支是前鏡頭，第二支是後鏡頭
+    const deviceList = [
+        { kind: 'videoinput', deviceId: 'cam1', label: 'cam1', facing: 'user' },
+        { kind: 'videoinput', deviceId: 'cam2', label: 'cam2', facing: 'environment' },
         { kind: 'audioinput', deviceId: 'mic1', label: 'mic1' },
         { kind: 'audioinput', deviceId: 'mic2', label: 'mic2' },
-        { kind: 'audiooutput', deviceId: 'default', label: 'default' }
+        { kind: 'audiooutput', deviceId: 'default', label: 'default' },
+        { kind: 'audiooutput', deviceId: 'speaker2', label: 'speaker2' }
     ];
+    window.__fake = {
+        displayMode: 'screen', denyCamera: false, denyDisplay: false, lastDisplay: null, gumCalls: [],
+        unplugged: [], // 已拔除的裝置
+        busy: []       // 被其他程式占用的裝置
+    };
+    const available = kind => deviceList.filter(device => device.kind === kind && !window.__fake.unplugged.includes(device.deviceId));
+    // 依照瀏覽器的規則挑選裝置：exact 必須符合；其餘條件只是偏好，不符合的項目越少越優先，同分取第一個
+    const pickDevice = (kind, constraint) => {
+        const wanted = deviceOf(constraint);
+        const candidates = available(kind).filter(device => !wanted.exact || device.deviceId === wanted.exact);
+        if (!candidates.length) {
+            throw wanted.exact
+                ? Object.assign(new Error('no match'), { name: 'OverconstrainedError', constraint: 'deviceId' })
+                : new DOMException('no device', 'NotFoundError');
+        }
+        const distance = device =>
+            (wanted.ideal && device.deviceId !== wanted.ideal ? 1 : 0) +
+            (constraint.facingMode && device.facing !== constraint.facingMode ? 1 : 0);
+        const chosen = candidates.reduce((best, device) => distance(device) < distance(best) ? device : best);
+        if (window.__fake.busy.includes(chosen.deviceId)) {
+            throw new DOMException('in use', 'NotReadableError');
+        }
+        return chosen;
+    };
+    const fromDevice = (track, device) => {
+        track.getSettings = () => ({ deviceId: device.deviceId });
+        Object.defineProperty(track, 'label', { value: device.label });
+        return track;
+    };
+    const sinks = new WeakMap();
+    HTMLMediaElement.prototype.setSinkId = async function (id) { sinks.set(this, id); };
+    Object.defineProperty(HTMLMediaElement.prototype, 'sinkId', { get() { return sinks.get(this) || ''; } });
+    const devices = navigator.mediaDevices;
+    devices.enumerateDevices = async () => ['videoinput', 'audioinput', 'audiooutput'].flatMap(available);
     devices.getUserMedia = async constraints => {
         window.__fake.gumCalls.push(constraints);
         if (constraints.video && window.__fake.denyCamera) {
@@ -88,10 +122,12 @@ function installFakeMedia(isSecondHost) {
         }
         const tracks = [];
         if (constraints.video) {
-            tracks.push(videoTrack(deviceOf(constraints.video) === 'cam2' ? '#ffff00' : '#00c000', 640, 480));
+            const device = pickDevice('videoinput', constraints.video);
+            tracks.push(fromDevice(videoTrack(device.deviceId === 'cam2' ? '#ffff00' : '#00c000', 640, 480), device));
         }
         if (constraints.audio) {
-            tracks.push(audioTrack(deviceOf(constraints.audio) === 'mic2' ? tones.mic2 : tones.mic1));
+            const device = pickDevice('audioinput', constraints.audio);
+            tracks.push(fromDevice(audioTrack(device.deviceId === 'mic2' ? tones.mic2 : tones.mic1), device));
         }
         return new MediaStream(tracks);
     };
@@ -380,6 +416,42 @@ const scenarios = {
         const late = await openViewer('devices-late', 'devices');
         await expectViewer(late, '中途加入的觀眾看到相同內容', view('camera2', 'none', 'mic2+tab'));
         await late.close();
+        return { host, viewer };
+    },
+
+    // 切換裝置時的意外狀況：占用、拔除、清單更新、鏡頭關閉中
+    async deviceFaults() {
+        const { host, viewer } = await startPair('faults');
+        const select = (id, value, handler) => host.evaluate(
+            `document.getElementById("${id}").value = "${value}"; ${handler}()`);
+        const selected = id => host.evaluate(`document.getElementById("${id}").value`);
+        const refresh = () => host.evaluate('initializeDeviceSelectors(true)');
+        await actions.mic(host);
+        await host.evaluate('window.__fake.busy = ["cam2", "mic2"]; true');
+        await select('cameraSelect', 'cam2', 'switchVideoDevice');
+        await select('microphoneSelect', 'mic2', 'switchAudioDevice');
+        await expectViewer(viewer, '選到被占用的裝置時維持原本的裝置', view('camera', 'none', 'mic'));
+        check('選單恢復為實際使用中的裝置',
+            await selected('cameraSelect') === 'cam1' && await selected('microphoneSelect') === 'mic1');
+        await host.evaluate('window.__fake.busy = []; true');
+        await actions.camera(host);
+        await select('cameraSelect', 'cam2', 'switchVideoDevice');
+        await expectViewer(viewer, '鏡頭關閉時更換鏡頭不會自動開啟', view('none', 'none', 'mic'));
+        await actions.camera(host);
+        await expectViewer(viewer, '重新開啟後使用新選的鏡頭', view('camera2', 'none', 'mic'));
+        await host.evaluate('window.__fake.unplugged = ["cam1"]; true');
+        await refresh();
+        await host.evaluate('window.__fake.unplugged = []; true');
+        await refresh();
+        check('清單更新後仍顯示使用中的裝置', await selected('cameraSelect') === 'cam2');
+        await host.evaluate(`window.__fake.unplugged = ["cam2"];
+            currentCameraStream.getTracks().forEach(track => { track.stop(); track.dispatchEvent(new Event('ended')); }); true`);
+        await actions.camera(host);
+        await expectViewer(viewer, '清單尚未更新就拔除鏡頭，改用其他鏡頭', view('camera', 'none', 'mic'));
+        check('選單顯示實際改用的鏡頭', await selected('cameraSelect') === 'cam1');
+        await select('audioOutputSelect', 'speaker2', 'switchAudioOutput');
+        check('音訊輸出套用到對方主播的聲音',
+            await host.evaluate('document.getElementById("cohostVideo").sinkId') === 'speaker2');
         return { host, viewer };
     },
 

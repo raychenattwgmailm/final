@@ -2275,3 +2275,49 @@ body {
 .modal-btn:hover i {
     transform: scale(1.1);
 }
+
+/* ===== 手機版：主持人控制台 ===== */
+.btn-control[hidden],
+.select-group[hidden],
+.video-fullscreen-btn[hidden] {
+    display: none;
+}
+
+.control-hint {
+    margin: 0 0 1rem;
+    font-size: 0.85rem;
+    line-height: 1.5;
+    color: #6b7280;
+}
+
+@media (max-width: 1100px) {
+    /* 依實際按鈕數量平均分配，不會多出落單的一顆 */
+    .control-buttons {
+        grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
+    }
+
+    .btn-control,
+    .select-group select,
+    .cohost-invite-btn {
+        min-height: 44px;
+    }
+}
+
+@media (max-width: 768px) {
+    /* 小於 16px 時，iPhone 點選輸入框會自動放大整個頁面 */
+    .stream-title-input,
+    .chat-input input,
+    .select-group select,
+    .quality-controls select {
+        font-size: 16px;
+    }
+}
+
+/* 手機橫放：避免預覽畫面比螢幕還高 */
+@media (max-height: 500px) and (orientation: landscape) {
+    .video-container:not(:fullscreen) {
+        width: min(100%, calc((100vh - 90px) * 16 / 9));
+        margin-left: auto;
+        margin-right: auto;
+    }
+}
