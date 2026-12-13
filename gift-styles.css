@@ -274,7 +274,7 @@
 }
 
 /* 平板與手機：禮物改成影片下方的橫列，不再浮在畫面與按鈕上面 */
-@media (max-width: 1024px), (max-height: 500px) and (orientation: landscape) {
+@media (max-width: 1024px), (max-height: 500px) and (orientation: landscape) and (pointer: coarse) {
     .gift-sidebar {
         position: static;
         transform: none;

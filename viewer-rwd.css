@@ -1871,17 +1871,29 @@
 }
 
 /* ===== 手機與平板版面修正 ===== */
-@media (max-width: 1024px), (max-height: 500px) and (orientation: landscape) {
-    /* 影片 → 禮物 → 聊天室；minmax(0, …) 讓內容不會把版面撐得比螢幕寬 */
+@media (max-width: 1024px), (max-height: 500px) and (orientation: landscape) and (pointer: coarse) {
+    /* 影片 → 禮物 → 主播資訊 → 聊天室；minmax(0, …) 讓內容不會把版面撐得比螢幕寬 */
     .viewer-container {
         grid-template-columns: minmax(0, 1fr);
         grid-template-rows: none;
         height: auto;
     }
 
-    .viewer-container > .video-section { order: 1; }
+    /* 拆開影片區塊，禮物才能緊貼在影片下方，不用往下捲就看得到 */
+    .viewer-container:not(.theater-mode):not(:fullscreen) > .video-section {
+        display: contents;
+    }
+
+    .viewer-container:not(.theater-mode):not(:fullscreen) .stream-video,
+    .viewer-container:not(.theater-mode):not(:fullscreen) .stream-header {
+        min-width: 0;
+        margin: 0 !important;
+    }
+
+    .viewer-container .stream-video { order: 1; }
     .viewer-container > .gift-sidebar { order: 2; }
-    .viewer-container > .chat-section { order: 3; }
+    .viewer-container .stream-header { order: 3; }
+    .viewer-container > .chat-section { order: 4; }
 }
 
 @media (max-width: 767px) {
@@ -1925,37 +1937,48 @@
     }
 }
 
-/* 手機橫放：左邊影片、右邊聊天室 */
-@media (max-height: 500px) and (orientation: landscape) {
+/* 手機橫放：左邊影片、右邊聊天室與禮物 */
+@media (max-height: 500px) and (orientation: landscape) and (pointer: coarse) {
     .viewer-container:not(.theater-mode):not(:fullscreen) {
-        grid-template-columns: minmax(0, 1.7fr) minmax(0, 1fr);
-        grid-template-rows: auto 1fr;
-        gap: 0.75rem;
+        grid-template-columns: minmax(0, 1.7fr) minmax(290px, 1fr);
+        grid-template-rows: calc(100vh - 5.5rem - 98px) auto auto;
+        gap: 0.5rem 0.75rem;
         margin-top: 4.5rem;
         margin-bottom: 0.75rem;
     }
 
-    .viewer-container:not(.theater-mode):not(:fullscreen) > .video-section {
-        grid-column: 1;
-        height: auto;
-        padding: 0.5rem;
+    .viewer-container:not(.theater-mode):not(:fullscreen) .stream-video {
+        grid-area: 1 / 1 / span 2 / 2;
+        align-self: start;
+        max-height: calc(100vh - 5.5rem) !important;
     }
 
-    .viewer-container:not(.theater-mode):not(:fullscreen) > .gift-sidebar {
-        grid-column: 1;
-        align-self: start;
+    .viewer-container:not(.theater-mode):not(:fullscreen) .stream-header {
+        grid-area: 3 / 1 / 4 / -1;
     }
 
     .viewer-container:not(.theater-mode):not(:fullscreen) > .chat-section {
-        grid-column: 2;
-        grid-row: 1 / span 2;
-        position: sticky !important;
-        top: 4.5rem;
-        align-self: start;
-        height: calc(100vh - 5.5rem) !important;
+        grid-area: 1 / 2 / 2 / 3;
+        height: 100% !important;
         min-height: 0 !important;
         max-height: none !important;
+        margin: 0 !important;
+        padding: 0.4rem;
     }
+
+    .viewer-container:not(.theater-mode):not(:fullscreen) > .gift-sidebar {
+        grid-area: 2 / 2 / 3 / 3;
+        gap: 4px;
+        height: 90px;
+        padding: 6px;
+    }
+
+    .viewer-container > .gift-sidebar .wallet-balance { padding: 2px 8px; }
+    .viewer-container > .gift-sidebar .gift-btn { height: 48px; }
+
+    .viewer-container:not(.theater-mode):not(:fullscreen) .chat-header { padding: 6px 8px !important; }
+    .viewer-container:not(.theater-mode):not(:fullscreen) .chat-input-container { padding: 6px !important; }
+    .viewer-container:not(.theater-mode):not(:fullscreen) .chat-messages { min-height: 0 !important; }
 
     .navbar {
         position: fixed;
@@ -1986,7 +2009,7 @@
 }
 
 /* 橫放手機的劇院模式：影片佔滿整個螢幕 (iPhone 不支援網頁全螢幕時也會用到) */
-@media (max-height: 500px) and (orientation: landscape) {
+@media (max-height: 500px) and (orientation: landscape) and (pointer: coarse) {
     body:has(.viewer-container.theater-mode) .navbar,
     .viewer-container.theater-mode .stream-header {
         display: none !important;
