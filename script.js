@@ -2077,6 +2077,8 @@ function connectToStreamingServer() {
                 type: 'broadcaster_join',
                 connectionRole: 'stream',
                 broadcasterId: getBroadcasterId(),
+                // 重新整理後這裡會是 null，伺服器據此通知對方主播連線已經結束
+                cohostBroadcasterId: cohostPeerSession ? cohostRemoteBroadcasterId : null,
                 userInfo: userInfo
             }));
 
@@ -2253,7 +2255,7 @@ function handleServerMessage(data) {
             break;
 
         case 'cohost_accept':
-            startCohostOffer(data.fromBroadcasterId);
+            handleCohostAccept(data);
             break;
 
         case 'cohost_offer':
@@ -2277,11 +2279,11 @@ function handleServerMessage(data) {
             break;
 
         case 'cohost_end':
-            endCohost(false);
+            handleCohostEnd(data);
             break;
 
         case 'cohost_error':
-            addMessage('系統', '邀請失敗：對方主播目前不在線');
+            handleCohostError(data);
             break;
             
         case 'ice_candidate':
@@ -3428,7 +3430,10 @@ let cohostRemoteBroadcasterId = null;
 let cohostRemoteVideoTrackId = null;
 let cohostRemoteVideoRoles = {};
 let cohostRemoteVideoTrackRoleById = new Map();
-let pendingCohostInvite = null;
+let pendingCohostInvite = null;        // 收到、尚未回覆的邀請
+let acceptedCohostInviteFrom = null;   // 已接受邀請，正在等對方送來連線資料
+let cohostAcceptTimer = null;
+const COHOST_ACCEPT_TIMEOUT_MS = 10000;
 let pendingCohostIceCandidates = [];
 let cohostRecoveryTimer = null;
 let cohostRestartTimeout = null;
@@ -3447,22 +3452,23 @@ function sendCohostMessage(payload) {
 }
 
 function inviteCohost(targetBroadcasterId) {
-    if (!targetBroadcasterId || targetBroadcasterId === getBroadcasterId()) {
+    const targetId = String(targetBroadcasterId || '');
+    if (!targetId || targetId === String(getBroadcasterId())) {
         return;
     }
-    cohostRemoteBroadcasterId = String(targetBroadcasterId);
-    sendCohostMessage({
+    // 目前的連線維持不動，等對方接受後才切換
+    if (sendCohostMessage({
         type: 'cohost_invite',
         fromBroadcasterId: getBroadcasterId(),
-        toBroadcasterId: String(targetBroadcasterId),
+        toBroadcasterId: targetId,
         fromName: currentUser?.displayName || currentUser?.username || '主播'
-    });
-    addMessage('系統', '已送出雙主播連線邀請，等待對方接受');
+    })) {
+        addMessage('系統', '已送出雙主播連線邀請，等待對方接受');
+    }
 }
 
 function handleCohostInvite(data) {
     pendingCohostInvite = data;
-    cohostRemoteBroadcasterId = String(data.fromBroadcasterId);
 
     const modal = document.getElementById('cohostInviteModal');
     const text = document.getElementById('cohostInviteText');
@@ -3475,38 +3481,104 @@ function handleCohostInvite(data) {
     addMessage('系統', `收到 ${data.fromName || '另一位主播'} 的雙主播連線邀請`);
 }
 
-function acceptCohostInvite() {
-    if (!pendingCohostInvite) return;
-    const invite = pendingCohostInvite;
+function dismissCohostInvite() {
     pendingCohostInvite = null;
-
     const modal = document.getElementById('cohostInviteModal');
     if (modal) modal.style.display = 'none';
+}
 
-    cohostRemoteBroadcasterId = String(invite.fromBroadcasterId);
+function clearCohostAcceptWait() {
+    acceptedCohostInviteFrom = null;
+    clearTimeout(cohostAcceptTimer);
+    cohostAcceptTimer = null;
+}
+
+// 開始與某位主播連線前，先清掉先前的連線
+function leaveCurrentCohost(nextBroadcasterId) {
+    if (cohostRemoteBroadcasterId && cohostRemoteBroadcasterId !== String(nextBroadcasterId)) {
+        endCohost(); // 正與其他主播連線，通知對方已結束
+    } else {
+        resetCohostConnection();
+    }
+}
+
+function acceptCohostInvite() {
+    if (!pendingCohostInvite) return;
+    const inviterId = String(pendingCohostInvite.fromBroadcasterId);
+
+    // 送不出去時保留邀請視窗，網路恢復後可以再按一次
+    if (!streamingSocket || streamingSocket.readyState !== WebSocket.OPEN) {
+        addMessage('系統', '網路連線中斷，恢復後請再按一次接受');
+        return;
+    }
+
+    dismissCohostInvite();
+    leaveCurrentCohost(inviterId);
+    cohostRemoteBroadcasterId = inviterId;
+    acceptedCohostInviteFrom = inviterId;
     sendCohostMessage({
         type: 'cohost_accept',
         fromBroadcasterId: getBroadcasterId(),
-        toBroadcasterId: invite.fromBroadcasterId
+        toBroadcasterId: inviterId
     });
-    addMessage('系統', '已接受雙主播連線邀請');
+    addMessage('系統', '已接受雙主播連線邀請，正在連線');
+    cohostAcceptTimer = setTimeout(() => {
+        addMessage('系統', '❌ 對方沒有回應，請重新邀請連線');
+        endCohost();
+    }, COHOST_ACCEPT_TIMEOUT_MS);
 }
 
 function rejectCohostInvite() {
     if (!pendingCohostInvite) return;
-    const invite = pendingCohostInvite;
-    pendingCohostInvite = null;
-
-    const modal = document.getElementById('cohostInviteModal');
-    if (modal) modal.style.display = 'none';
-
+    const inviterId = String(pendingCohostInvite.fromBroadcasterId);
+    dismissCohostInvite();
     sendCohostMessage({
         type: 'cohost_end',
+        reason: 'rejected',
         fromBroadcasterId: getBroadcasterId(),
-        toBroadcasterId: invite.fromBroadcasterId
+        toBroadcasterId: inviterId
     });
-    cohostRemoteBroadcasterId = null;
     addMessage('系統', '已拒絕雙主播連線邀請');
+}
+
+// 對方接受了邀請：由邀請方建立連線
+function handleCohostAccept(data) {
+    const remoteId = String(data.fromBroadcasterId);
+    // 雙方互相邀請且都按了接受時，只由編號較小的一方建立連線，避免兩邊互相覆蓋
+    if (acceptedCohostInviteFrom === remoteId &&
+        String(getBroadcasterId()).localeCompare(remoteId) > 0) {
+        return;
+    }
+    clearCohostAcceptWait();
+    if (pendingCohostInvite && String(pendingCohostInvite.fromBroadcasterId) === remoteId) {
+        dismissCohostInvite();
+    }
+    leaveCurrentCohost(remoteId);
+    startCohostOffer(remoteId);
+}
+
+function handleCohostEnd(data) {
+    const remoteId = String(data.fromBroadcasterId);
+    if (data.reason === 'rejected') {
+        addMessage('系統', '對方拒絕了雙主播連線邀請');
+        return;
+    }
+    if (pendingCohostInvite && String(pendingCohostInvite.fromBroadcasterId) === remoteId) {
+        dismissCohostInvite();
+    }
+    // 只處理目前連線對象的結束通知
+    if (cohostRemoteBroadcasterId === remoteId) {
+        endCohost(false);
+    }
+}
+
+function handleCohostError(data) {
+    if (data.requestType === 'cohost_invite') {
+        addMessage('系統', '邀請失敗：對方主播目前不在線');
+    } else if (data.requestType === 'cohost_accept') {
+        addMessage('系統', '連線失敗：對方主播已經離線');
+        endCohost(false);
+    }
 }
 
 function createCohostPeerConnection(remoteBroadcasterId, connectionId) {
@@ -3816,13 +3888,15 @@ function syncCohostRemoteVideoTrackRoles(peerConnection) {
 async function handleCohostOffer(data) {
     try {
         const remoteBroadcasterId = String(data.fromBroadcasterId);
-        const peerConnection = cohostPeerConnection &&
-            cohostRemoteBroadcasterId === remoteBroadcasterId
+        clearCohostAcceptWait();
+        // 只有同一條連線的重新協商才沿用；對方重新整理或重新邀請時編號不同，必須建立新的連線
+        const isCurrentConnection = Boolean(cohostPeerConnection && cohostPeerSession) &&
+            !cohostPeerSession.closed &&
+            cohostRemoteBroadcasterId === remoteBroadcasterId &&
+            cohostPeerSession.connectionId === data.connectionId;
+        const peerConnection = isCurrentConnection
             ? cohostPeerConnection
             : createCohostPeerConnection(remoteBroadcasterId, null);
-        if (!cohostPeerSession) {
-            cohostPeerSession = new LiveConnectionCore.PeerSession(peerConnection, null);
-        }
         const activePeerSession = cohostPeerSession;
         const earlyCandidates = pendingCohostIceCandidates.filter(candidate =>
             candidate.fromBroadcasterId === remoteBroadcasterId &&
@@ -3877,7 +3951,7 @@ async function handleCohostIce(data) {
         String(data.fromBroadcasterId) !== String(cohostRemoteBroadcasterId)) {
         return;
     }
-    if (!cohostPeerSession) {
+    if (!cohostPeerSession || !cohostPeerSession.matchesConnection(data.connectionId)) {
         pendingCohostIceCandidates.push(data);
         return;
     }
@@ -3896,7 +3970,14 @@ function endCohost(notifyOther = true) {
             toBroadcasterId: cohostRemoteBroadcasterId
         });
     }
+    resetCohostConnection();
+    addMessage('系統', '已結束雙主播連線');
+}
+
+// 清除本機的雙主播連線與畫面，不通知對方
+function resetCohostConnection() {
     clearCohostRecoveryTimers();
+    clearCohostAcceptWait();
     cohostRestartInProgress = false;
     cohostRestartAttempts = 0;
     if (cohostPeerSession) cohostPeerSession.close();
@@ -3908,18 +3989,8 @@ function endCohost(notifyOther = true) {
     cohostRemoteVideoTrackRoleById.clear();
     cohostRemoteBroadcasterId = null;
     pendingCohostIceCandidates = [];
-    const remoteVideo = document.getElementById('cohostVideo');
-    if (remoteVideo) remoteVideo.srcObject = null;
-    const cohostPipVideo = document.getElementById('cohostPipVideo');
-    if (cohostPipVideo) cohostPipVideo.srcObject = null;
-    const cohostPipWrapper = document.getElementById('cohostPipWrapper');
-    if (cohostPipWrapper) cohostPipWrapper.style.display = 'none';
-    const panel = document.getElementById('cohostVideoPanel');
-    if (panel) panel.style.display = 'none';
-    const container = document.querySelector('.video-container');
-    if (container) container.classList.remove('cohost-active');
+    // 對方的畫面與聲音由 updateLocalStreamComposition 依目前狀態一併收起
     updateLocalStreamComposition();
-    addMessage('系統', '已結束雙主播連線');
 }
 
 window.inviteCohost = inviteCohost;

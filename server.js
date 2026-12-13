@@ -486,6 +486,7 @@ function handleBroadcasterJoin(wss, message) {
         streamTitle: existingBroadcaster ? existingBroadcaster.streamTitle : '',
         viewers: viewers,
         viewerCount: viewers.size,
+        cohostBroadcasterId: existingBroadcaster ? existingBroadcaster.cohostBroadcasterId : undefined,
         currentEffect: existingBroadcaster ? existingBroadcaster.currentEffect : 'clear'
     });
     const broadcaster = activeBroadcasters.get(broadcasterId);
@@ -537,6 +538,15 @@ function handleBroadcasterJoin(wss, message) {
     console.log('主播資訊:', userInfo);
     console.log('已添加到多主播系統:', broadcasterId);
     console.log('當前活躍主播數量:', activeBroadcasters.size);
+
+    // 網路短暫中斷後重連：沿用雙主播狀態；重新整理頁面：原本的連線已不存在，通知對方結束
+    if (message.cohostBroadcasterId !== undefined) {
+        const currentCohostId = message.cohostBroadcasterId ? String(message.cohostBroadcasterId) : undefined;
+        if (broadcaster.cohostBroadcasterId !== currentCohostId) {
+            endCohostFor(broadcasterId);
+            broadcaster.cohostBroadcasterId = currentCohostId;
+        }
+    }
     
     // 廣播新主播上線消息給所有觀眾
     broadcastToAllViewers({
@@ -1746,6 +1756,7 @@ function handleBroadcasterDisconnect(broadcasterId, ws) {
                 return;
             }
 
+            endCohostFor(broadcasterId);
             activeBroadcasters.delete(broadcasterId);
             musicStreamStates.delete(broadcasterId);
             tabAudioStates.delete(broadcasterId);
@@ -1842,6 +1853,32 @@ function broadcastToAllBroadcasters(message, excludeBroadcasterId = null) {
     });
 }
 
+// 結束某位主播目前的雙主播狀態，並通知對方與雙方觀眾
+function endCohostFor(broadcasterId) {
+    const broadcaster = activeBroadcasters.get(broadcasterId);
+    const partnerId = broadcaster && broadcaster.cohostBroadcasterId;
+    if (!partnerId) return;
+
+    const notifyViewers = (id, cohostId) => broadcastToBroadcasterViewers(id, {
+        type: 'cohost_ended',
+        broadcasterId: id,
+        cohostBroadcasterId: cohostId
+    });
+    delete broadcaster.cohostBroadcasterId;
+    notifyViewers(broadcasterId, partnerId);
+
+    const partner = activeBroadcasters.get(partnerId);
+    if (partner && partner.cohostBroadcasterId === broadcasterId) {
+        delete partner.cohostBroadcasterId;
+        notifyViewers(partnerId, broadcasterId);
+        sendJSON(partner.ws, {
+            type: 'cohost_end',
+            fromBroadcasterId: broadcasterId,
+            toBroadcasterId: partnerId
+        });
+    }
+}
+
 // 廣播訊息給特定主播的所有觀眾和主播本人
 function handleCohostRelay(senderWs, message) {
     const senderId = senderWs.broadcasterId;
@@ -1855,6 +1892,7 @@ function handleCohostRelay(senderWs, message) {
         sendJSON(senderWs, {
             type: 'cohost_error',
             error: 'invalid_sender_or_target',
+            requestType: message.type,
             targetBroadcasterId: targetId ? String(targetId) : null
         });
         return;
@@ -1865,6 +1903,7 @@ function handleCohostRelay(senderWs, message) {
         sendJSON(senderWs, {
             type: 'cohost_error',
             error: 'target_offline',
+            requestType: message.type,
             targetBroadcasterId: String(targetId)
         });
         return;
@@ -1876,6 +1915,9 @@ function handleCohostRelay(senderWs, message) {
     });
 
     if (message.type === 'cohost_accept') {
+        // 任一方原本正與其他主播連線時，先結束舊的
+        if (sender.cohostBroadcasterId !== String(targetId)) endCohostFor(String(senderId));
+        if (target.cohostBroadcasterId !== String(senderId)) endCohostFor(String(targetId));
         sender.cohostBroadcasterId = String(targetId);
         target.cohostBroadcasterId = String(senderId);
         activeBroadcasters.set(String(senderId), sender);
@@ -1896,24 +1938,22 @@ function handleCohostRelay(senderWs, message) {
         });
     }
 
-    if (message.type === 'cohost_end') {
-        const senderCohostId = sender.cohostBroadcasterId;
-        const targetCohostId = target.cohostBroadcasterId;
+    // 拒絕邀請也會送出 cohost_end，不可影響雙方與其他主播進行中的連線
+    if (message.type === 'cohost_end' && sender.cohostBroadcasterId === String(targetId)) {
         delete sender.cohostBroadcasterId;
-        delete target.cohostBroadcasterId;
-        activeBroadcasters.set(String(senderId), sender);
-        activeBroadcasters.set(String(targetId), target);
-
         broadcastToBroadcasterViewers(String(senderId), {
             type: 'cohost_ended',
             broadcasterId: String(senderId),
-            cohostBroadcasterId: senderCohostId || String(targetId)
+            cohostBroadcasterId: String(targetId)
         });
-        broadcastToBroadcasterViewers(String(targetId), {
-            type: 'cohost_ended',
-            broadcasterId: String(targetId),
-            cohostBroadcasterId: targetCohostId || String(senderId)
-        });
+        if (target.cohostBroadcasterId === String(senderId)) {
+            delete target.cohostBroadcasterId;
+            broadcastToBroadcasterViewers(String(targetId), {
+                type: 'cohost_ended',
+                broadcasterId: String(targetId),
+                cohostBroadcasterId: String(senderId)
+            });
+        }
     }
 }
 

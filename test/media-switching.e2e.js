@@ -289,6 +289,11 @@ async function openPage(participant, url) {
         return response.result?.result?.value;
     };
     page.measure = () => page.evaluate(`(${measureViewer})()`);
+    page.reload = async () => {
+        await page.evaluate('window.__beforeReload = true');
+        await send('Page.reload');
+        await waitFor(() => page.evaluate('!window.__beforeReload && isStreaming'), '重新整理後恢復直播');
+    };
     page.close = async () => {
         openPages.delete(page);
         await send('Page.close');
@@ -556,6 +561,111 @@ const scenarios = {
         await expectViewer(otherViewer, '對方的觀眾也只剩對方的來源', view('camera', 'none', 'b-tab'));
         await other.close();
         return { host, viewer };
+    },
+
+    // 邀請、接受後一定要連得上，不受先前連線或其他邀請影響
+    async cohostInvite() {
+        const hosts = {};
+        for (const id of ['inva', 'invb', 'invc']) {
+            hosts[id] = await openHost(id);
+            await waitFor(() => hosts[id].evaluate('isStreaming'), `${id} 開始直播`);
+        }
+        const { inva: a, invb: b, invc: c } = hosts;
+        const viewer = await openViewer('inva-viewer', 'inva');
+        await sleep(2500);
+        const linked = async (page, id) => page.evaluate(`Boolean(cohostPeerConnection) &&
+            cohostPeerConnection.connectionState === 'connected' && cohostRemoteBroadcasterId === '${id}' &&
+            document.getElementById('cohostVideoPanel').style.display === 'block' &&
+            document.getElementById('cohostVideo').videoWidth > 0`);
+        const idle = page => page.evaluate(`!cohostPeerConnection &&
+            document.getElementById('cohostVideoPanel').style.display === 'none'`);
+        const expectState = async (label, test) => {
+            let ok = false;
+            for (let attempt = 0; attempt < 40 && !ok; attempt += 1) {
+                await sleep(200);
+                ok = await test();
+            }
+            check(label, ok);
+        };
+        const expectLinked = label => expectState(label,
+            async () => await linked(a, 'invb') && await linked(b, 'inva'));
+        const invited = (page, from) => waitFor(() => page.evaluate(
+            `pendingCohostInvite && pendingCohostInvite.fromBroadcasterId === '${from}'`), '收到連線邀請');
+        const invite = async (from, fromId, to, toId) => {
+            await from.evaluate(`inviteCohost('${toId}')`);
+            await invited(to, fromId);
+        };
+        const accept = page => page.evaluate('document.getElementById("cohostAcceptBtn").click()');
+
+        await invite(a, 'inva', b, 'invb');
+        await accept(b);
+        await expectLinked('第一次邀請');
+        await a.reload();
+        await expectState('邀請方重新整理後，對方不會留下停住的畫面', () => idle(b));
+        await invite(a, 'inva', b, 'invb');
+        await accept(b);
+        await expectLinked('邀請方重新整理後再邀請');
+        await b.reload();
+        await invite(a, 'inva', b, 'invb');
+        await accept(b);
+        await expectLinked('受邀方重新整理後再邀請');
+        await invite(b, 'invb', a, 'inva');
+        await accept(a);
+        await expectLinked('連線中換另一方重新邀請');
+        await a.evaluate('cohostPeerSession.close(); true'); // 只有一邊知道連線已經中斷
+        await invite(a, 'inva', b, 'invb');
+        await accept(b);
+        await expectLinked('單方面中斷後再邀請');
+
+        await invite(c, 'invc', a, 'inva');
+        await a.evaluate('document.getElementById("cohostRejectBtn").click()');
+        await sleep(1000);
+        await expectLinked('連線中拒絕第三位主持人的邀請，不影響目前連線');
+        await a.evaluate('endCohost()');
+        await expectState('結束後雙方都恢復單人直播', async () => await idle(a) && await idle(b));
+        await expectViewer(viewer, '觀眾端恢復單一畫面', view('camera', 'none', 'none'));
+
+        await invite(a, 'inva', b, 'invb');
+        await invite(b, 'invb', a, 'inva');
+        await Promise.all([accept(a), accept(b)]);
+        await expectLinked('雙方互相邀請並同時接受');
+        await a.evaluate('endCohost()');
+        await expectState('再次結束', async () => await idle(a) && await idle(b));
+        await invite(a, 'inva', b, 'invb');
+        await invite(b, 'invb', a, 'inva');
+        await accept(b);
+        await expectLinked('雙方互相邀請，其中一方接受');
+        check('另一方的邀請視窗自動關閉',
+            await a.evaluate('document.getElementById("cohostInviteModal").style.display') === 'none');
+
+        await invite(c, 'invc', a, 'inva');
+        await accept(a);
+        await expectState('連線中改接受第三位主持人', async () =>
+            await linked(a, 'invc') && await linked(c, 'inva') && await idle(b));
+        await a.evaluate('endCohost()');
+        await expectState('結束與第三位主持人的連線', async () => await idle(a) && await idle(c));
+
+        await invite(a, 'inva', b, 'invb');
+        await accept(b);
+        await expectLinked('再次與第二位主持人連線');
+        await invite(a, 'inva', c, 'invc');
+        await accept(c);
+        await expectState('連線中邀請第三位主持人並被接受', async () =>
+            await linked(a, 'invc') && await linked(c, 'inva') && await idle(b));
+        await actions.camera(a);
+        await a.evaluate('endCohost()');
+        await expectState('鏡頭關閉時結束連線，對方畫面也會收起', async () => await idle(a) && await idle(c));
+        await actions.camera(a);
+
+        await invite(a, 'inva', b, 'invb');
+        await b.evaluate('streamingSocket.close(); document.getElementById("cohostAcceptBtn").click()');
+        check('信令中斷時按接受，邀請不會消失', await b.evaluate(
+            'Boolean(pendingCohostInvite) && document.getElementById("cohostInviteModal").style.display === "flex"'));
+        await waitFor(() => b.evaluate('streamingSocket && streamingSocket.readyState === 1'), '信令重新連線');
+        await sleep(500);
+        await accept(b);
+        await expectLinked('信令恢復後再按接受');
+        return { host: a, viewer };
     }
 };
 
