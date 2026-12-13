@@ -3045,7 +3045,7 @@ function selectTopUp(amount) {
     options.forEach(opt => {
         opt.classList.remove('selected');
         const coinText = opt.querySelector('.coin-amount').textContent;
-        if (coinText.includes(amount)) {
+        if (parseInt(coinText, 10) === amount) {
             opt.classList.add('selected');
         }
     });
